@@ -368,3 +368,17 @@ export type Capabilities = components["Capabilities"];
 /** One harness as capabilities list it: its id (a built-in one, or one the server's harness modules add), its label and
  *  what it promises, whether it runs here and why not. */
 export type HarnessOfferView = Capabilities["harnesses"][number];
+
+/** Persistent local named projects under `<data>/projects/<slug>/` (projects/1). */
+export type Project = components["Project"];
+export type ProjectCreate = components["ProjectCreate"];
+export type ProjectList = components["ProjectList"];
+export type ProjectFileList = components["ProjectFileList"];
+
+/** Missions over native team + wake lead runs (missions/1). */
+export type MissionMeta = components["MissionMeta"];
+export type MissionCreate = components["MissionCreate"];
+export type MissionSummary = components["MissionSummary"];
+export type MissionDetail = components["MissionDetail"];
+export type MissionList = components["MissionList"];
+export type MissionStopResult = components["MissionStopResult"];

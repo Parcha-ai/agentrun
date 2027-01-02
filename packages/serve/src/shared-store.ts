@@ -45,3 +45,16 @@ export const SHARED_NEEDS_ARCHIL = `${SHARED_STORE_ENV}=1 (several servers on on
 export function refuseLocalUploads(): never {
   throw unsupported("uploads", `This server shares its store with others (${SHARED_STORE_ENV}=1) and has no uploads disk they all reach, so it keeps no uploads: connect Archil (ARCHIL_API_KEY).`);
 }
+
+/** Refuses named local projects when the server shares its store with other servers (`AGENTRUN_SHARED_STORE=1`) or
+ *  keeps run folders on Archil disks (Mode 2), since `<data>/projects/<slug>` lives on one host's local disk and
+ *  separate-disk servers or runners would not share its files. Single-host `--no-runner` (`server-and-runner`) in
+ *  Mode 1 shares `--data` across both processes and stays served. */
+export function refuseLocalProjects(reason: "shared_store" | "archil_mode"): never {
+  throw unsupported(
+    "projects",
+    reason === "shared_store"
+      ? `This server shares its store with others (${SHARED_STORE_ENV}=1), so local project folders under the data directory are not shared across servers or separate-disk runners.`
+      : "This server keeps run folders on Archil disks (Mode 2), where local project folders under the data directory are not shared with separate-disk runners.",
+  );
+}

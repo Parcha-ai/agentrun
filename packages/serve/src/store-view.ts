@@ -1570,6 +1570,12 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
       return computerWaitOf(store.readJournal(runId, SERVED_JOURNAL), next, BACKGROUND_CONTEXT);
     })(runRow.backoffUntil) : undefined;
   const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind) || launch?.toldAnswers?.includes(kind))) ?? ((await filesUnfinished(store, runId, launch)) ? FILES_INCOMPLETE : undefined);
+  // A withheld run's mission metadata never exposes raw title or goal; otherwise both go through the run's redactor.
+  const shownMission = launch?.mission ? {
+    ...launch.mission,
+    title: unshown ? WITHHELD_TITLE : shownWords(titleHeadHeld(launch.mission.title, titleClipped(launch.mission.title), values)),
+    goal: unshown ? WITHHELD_TITLE : withoutLoopback(redactedAnswer(launch.mission.goal, values)),
+  } : undefined;
   return {
     ...(run.cli_learning && !unshown ? {cli_learning:redactedOutput(run.cli_learning,values)}:{}),
     ...(run.factory ? { factory: { ...run.factory, controls: {
@@ -1654,6 +1660,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     trigger: launch?.trigger ? { id: launch.trigger.id, firing_key: launch.trigger.firing_key } : null,
     // The caller's labels, as given at the start ({} when none): its own strings, never cut.
     labels: runRow.labels,
+    ...(launch?.project ? { project_id: launch.project.id } : {}),
+    ...(shownMission ? { mission: shownMission } : {}),
     // Its tool quotas, as its start gave them, each with how many covered calls have run (toolQuotasRead); absent for none.
     ...(launch?.toolQuotas?.length ? { tool_quotas: await toolQuotasRead(store, runId, launch, runRow.revisionId) } : {}),
     // Its own denies, as its start gave them (RunCreate tool_settings); absent for none.
@@ -1754,6 +1762,8 @@ export function summaryOfView(view: Record<string, unknown>): Record<string, unk
     ...(effort ? { effort } : {}),
     ...(view.idle_paused ? { idle_paused: true } : {}),
     created_at, ended_at, error, review, pending: listedPending(pending as Pending), cost, stopped_for, budget_refused_calls, archived_at, imported_from, trigger, labels,
+    ...(typeof view.project_id === "string" ? { project_id: view.project_id } : {}),
+    ...(view.mission ? { mission: view.mission } : {}),
     learning: learning ? shortOf(learning as Parameters<typeof shortOf>[0]) : null,
     // Read off the run's record, so a list carries it with no read of the run's journal.
     path: view.path, workflow: view.workflow,

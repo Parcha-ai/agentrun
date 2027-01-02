@@ -49,7 +49,7 @@ import { httpListener } from "./http-listener.js";
 import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_HEADER, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
 import { KEEP_ENV, API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, keepsUnsaved, resultGuardFrom, oneFileSystemOn, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams, teamBoundsFrom } from "./env-switch.js";
-import { teamListOf } from "./team-list.js";
+import { TEAM_AGENTS_WILDCARD, teamListOf } from "./team-list.js";
 import { TEAM_TOOL } from "./team.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
 import { budgetProviders, TOOL_PROVIDERS } from "./prices.js";
@@ -102,7 +102,7 @@ import { LoadShed, type ShedSettings, shedRefusalLog, shedSettingsOf } from "./l
 import { shedRead } from "./http-read-admission.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, standBy, takeOver, urlOf } from "./listen-first.js";
 import { diskCheck, freeBytesAt } from "./disk-health.js";
-import { refuseLocalUploads, SHARED_NEEDS_ARCHIL, sharedStoreProblem } from "./shared-store.js";
+import { refuseLocalProjects, refuseLocalUploads, SHARED_NEEDS_ARCHIL, sharedStoreProblem } from "./shared-store.js";
 import { HANDOFF_ENV, type HandoffSettings, HttpDrain } from "./handoff.js";
 import { IMPORT_HEAP_MB } from "./import.js";
 import type { ImportTask } from "./import-worker.js";
@@ -157,6 +157,9 @@ import { agentReadRoutes } from "./routes/agents.js";
 import { learningReadRoutes } from "./routes/learning-reads.js";
 import { workflowValidation } from "./routes/workflow-validation.js";
 import { MAX_MESSAGE, runCommandRoutes } from "./routes/run-commands.js";
+import { projectRoutes } from "./routes/projects.js";
+import { missionRoutes } from "./routes/missions.js";
+import { getProject as getNamedProject, projectIdIssues } from "./projects.js";
 import { serverReadRoutes } from "./routes/server-reads.js";
 import { runListRoutes } from "./routes/run-list.js";
 import { type ReadSources, runReadRoutes } from "./routes/run-read.js";
@@ -2847,6 +2850,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     dropsFor: (revision) => harnessDrops(env, harnessOfBody(revision.body as { harness?: string })),
   });
   const pinnedOf = runRevisionSelector(agents.revision);
+  const assertLocalProjects = async (): Promise<void> => {
+    if (options.sharedStore) refuseLocalProjects("shared_store");
+    if ((await modeNow()) === 2) refuseLocalProjects("archil_mode");
+  };
   const startDeps: StartDeps = {
     earlierRuns: earlierRuns({ store, sealKey, signIns, outOfScope: runOutOfScope }),
     heldNetwork: (kind, provider, rule) => {
@@ -2888,6 +2895,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     mediaReady: () => mediaRunnersReady(store.runners, store.settings).catch(() => false),
     runBodyIssues,
     boundRepos: async (agentId, own) => bindingOf(await store.triggers.list(agentId), agentId, own),
+    projectOf: async (projectId) => {
+      await assertLocalProjects();
+      const found = await getNamedProject(store.settings, projectId, workspaceNow() ?? null);
+      return found ? { id: found.id, name: found.name, description: found.description } : undefined;
+    },
     pinnedOf,
     inputIssuesOf,
     explainRun,
@@ -4081,6 +4093,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function teamSaveIssues(toolSettings: unknown, workspace: string | null, self: string | undefined): Promise<InputIssue[]> {
     const issues: InputIssue[] = [];
     for (const [index, id] of teamListOf(toolSettings).entries()) {
+      if (id === TEAM_AGENTS_WILDCARD) continue;
       const field = `definition.tool_settings.team.agents[${index}]`;
       if (id === self) issues.push({ field, reason: "not_allowed", message: "An agent never starts itself: leave its own id out." });
       else if (!(await store.agents.get(id)) || ((await store.agents.workspace(id)) ?? null) !== workspace) issues.push({ field, reason: "not_found", message: `There is no agent ${id} here to start.` });
@@ -4411,6 +4424,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     issues.push(...holdIssues(body), ...paneIssues(body), ...paneNameIssues(body), ...existingComputerBodyIssues(body, options.launchHook !== undefined));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
+    issues.push(...projectIdIssues(body.project_id, "project_id"));
+    if (isObject(body.labels) && typeof body.project_id === "string" && body.labels.project_id !== undefined && body.labels.project_id !== body.project_id) {
+      issues.push({ field: "labels.project_id", reason: "not_allowed", message: "labels.project_id must match project_id when both are sent." });
+    }
     if (body.command_seconds !== undefined && !(typeof body.command_seconds === "number" && Number.isInteger(body.command_seconds) && body.command_seconds >= 60 && body.command_seconds <= 3600)) {
       issues.push({ field: "command_seconds", reason: "wrong_type", message: "command_seconds must be a whole number from 60 to 3600." });
     }
@@ -4513,6 +4530,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env), hooked: options.launchHook !== undefined, teams: runTeams(env),
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
   });
+  const projectsApi = projectRoutes({ data, store, bodyOf, serverSecrets, idempotent, assertLocalProjects });
   const computerHttp = computerHttpRoutes({
     attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
     // It lists by each run's computer: a run whose rows' cut is refused is listed withheld, never the whole list refused.
@@ -4611,6 +4629,24 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     env,
     purgeInTurn: (agentId, id, copies) => deleteInTurn(agentId, () => purgeRun(deleteHostOf(copies), id)),
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
+  });
+  const missionsApi = missionRoutes({
+    store, env, hooked: options.launchHook !== undefined,
+    bodyOf, linkOrigin,
+    hasShellForAgents: async () => noBoxRefusal(["bash"], boxOffers, toolOf, await runnerShellNow(), "definition") === undefined,
+    getAgent: async (agentId) => (await agentOutOfScope(agentId)) ? undefined : ((await agents.get(agentId)) ?? undefined),
+    needRunnableAgent,
+    createAgentOf: (body) => createAgentOf(body),
+    startRunOf,
+    needRun,
+    runOutOfScope,
+    runRead,
+    runStatusState,
+    runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
+    runOfOrigin: (key) => agents.request(() => agents.store.runOfOrigin(key)),
+    idempotent,
+    stopRun: (run, request) => runCommands.stopRun(run, request),
+    assertLocalProjects,
   });
 
   const connections = () => new CliLearningConnections(store, sdkSecret);
@@ -5234,6 +5270,24 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "stopRun":
         return await runCommands.stop(req, res, url, id);
+      case "listProjects":
+        return await projectsApi.list(res);
+      case "createProject":
+        return await projectsApi.create(req, res);
+      case "getProject":
+        return await projectsApi.get(res, id);
+      case "listProjectFiles":
+        return await projectsApi.files(res, id);
+      case "readProjectFile":
+        return await projectsApi.readFile(req, res, url, id, second);
+      case "listMissions":
+        return await missionsApi.list(req, res, url);
+      case "createMission":
+        return await missionsApi.create(req, res);
+      case "getMission":
+        return await missionsApi.get(req, res, id);
+      case "stopMission":
+        return await missionsApi.stop(req, res, url, id);
       case "cancelRun":
         return await runCommands.cancelRun(req, res, url, id);
       case "answerApproval":

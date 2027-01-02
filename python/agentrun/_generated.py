@@ -168,7 +168,11 @@ __all__ = [
     "CreateFileResponse",
     "CreateInlineRunBody",
     "CreateInlineRunResponse",
+    "CreateMissionBody",
+    "CreateMissionResponse",
     "CreatePairingResponse",
+    "CreateProjectBody",
+    "CreateProjectResponse",
     "CreateRunBody",
     "CreateRunComputerViewerBody",
     "CreateRunComputerViewerResponse",
@@ -598,6 +602,7 @@ __all__ = [
     "GetMcpServerResponseComposioAccount",
     "GetMcpServerResponseOauth",
     "GetMcpServerResponseToolsItem",
+    "GetMissionResponse",
     "GetModelGatewayResponse",
     "GetModelGatewayResponseModels",
     "GetModelGatewayResponseSecret",
@@ -620,6 +625,7 @@ __all__ = [
     "GetPricesResponse",
     "GetPricesResponseBrowserItem",
     "GetPricesResponseComputeItem",
+    "GetProjectResponse",
     "GetRevisionSkillsResponse",
     "GetRunBrowserResponse",
     "GetRunBrowserResponseObject1",
@@ -1052,6 +1058,9 @@ __all__ = [
     "ListMcpServersResponseServersItemComposioAccount",
     "ListMcpServersResponseServersItemOauth",
     "ListMcpServersResponseServersItemToolsItem",
+    "ListMissionsResponse",
+    "ListProjectFilesResponse",
+    "ListProjectsResponse",
     "ListRemoteConnectorsResponse",
     "ListRemoteConnectorsResponseConnectorsItem",
     "ListRemoteConnectorsResponseConnectorsItemCapabilities",
@@ -1183,6 +1192,18 @@ __all__ = [
     "MessageCreateTriggerFiring",
     "MessageResult",
     "Meter",
+    "MissionCreate",
+    "MissionDetail",
+    "MissionDetailTeam",
+    "MissionDetailWake",
+    "MissionDetailWakePullRequestsItem",
+    "MissionList",
+    "MissionStopResult",
+    "MissionSummary",
+    "MissionSummaryTeam",
+    "MissionSummaryWake",
+    "MissionSummaryWakePullRequestsItem",
+    "MissionsResource",
     "MoveSourceAgentBody",
     "MoveSourceAgentResponse",
     "MoveSourceAgentResponseSource",
@@ -1209,6 +1230,12 @@ __all__ = [
     "PreviewMcpServerBodyObject2",
     "PreviewMcpServerResponse",
     "PreviewMcpServerResponseToolsItem",
+    "Project",
+    "ProjectCreate",
+    "ProjectFileList",
+    "ProjectFileListFilesItem",
+    "ProjectList",
+    "ProjectsResource",
     "PublishSourceSyncBody",
     "PublishSourceSyncResponse",
     "PullLocalModelBody",
@@ -1448,6 +1475,7 @@ __all__ = [
     "RunListWorkingItemSpendTools",
     "RunListWorkingItemSpendToolsLinesItem",
     "RunLostTurnsItem",
+    "RunMission",
     "RunModelPayer",
     "RunModelPayerMoved",
     "RunModelPayerMovesItem",
@@ -1505,6 +1533,7 @@ __all__ = [
     "RunSummaryImportedFrom",
     "RunSummaryLearning",
     "RunSummaryLearningWorkflowsItem",
+    "RunSummaryMission",
     "RunSummaryNative",
     "RunSummaryNativeSelector",
     "RunSummaryNativeUsage",
@@ -1716,6 +1745,7 @@ __all__ = [
     "StartSdkRunResponseLearningCheck",
     "StartSdkRunResponseLearningCheckWorkflow",
     "StartSdkRunResponseLearningWorkflowsItem",
+    "StopMissionResponse",
     "StopResult",
     "StopRunResponse",
     "TakeOverRunComputerBody",
@@ -4500,6 +4530,8 @@ class RunSummary(_RunSummaryRequired, total=False):
     wake_missed: RunSummaryWakeMissed
     wake_held: Literal[True]
     team: RunSummaryTeam
+    project_id: str
+    mission: RunSummaryMission
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
     cli_learning: RunSummaryCliLearning
@@ -4640,6 +4672,14 @@ class RunSummaryTeam(TypedDict, total=False):
     waiting: int
     lead: str
     name: str
+
+
+class RunSummaryMission(TypedDict):
+    title: str
+    goal: str
+    project_id: str | None
+    lead_agent_id: Id
+    created_at: Timestamp
 
 
 class _RunSummaryComputerRequired(TypedDict):
@@ -8636,6 +8676,8 @@ class Run(_RunRequired, total=False):
     wake_missed: RunWakeMissed
     wake_held: Literal[True]
     team: RunTeam
+    project_id: str
+    mission: RunMission
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
@@ -8938,6 +8980,14 @@ class RunTeam(TypedDict, total=False):
     waiting: int
     lead: str
     name: str
+
+
+class RunMission(TypedDict):
+    title: str
+    goal: str
+    project_id: str | None
+    lead_agent_id: Id
+    created_at: Timestamp
 
 
 RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})
@@ -10923,6 +10973,154 @@ class SaveMcpServerResponseComposio(TypedDict):
     note: str
 
 
+CreateMissionBody: TypeAlias = "MissionCreate"
+
+
+class _MissionCreateRequired(TypedDict):
+    goal: str
+
+
+class MissionCreate(_MissionCreateRequired, total=False):
+    title: str
+    project_id: str
+    agent_id: Id
+    effort: Effort
+    max_cost_usd: float
+    file_ids: list[Id]
+    labels: dict[str, str]
+
+
+CreateMissionResponse: TypeAlias = "MissionDetail"
+
+
+class _MissionDetailRequired(TypedDict):
+    id: Id
+    run_id: Id
+    title: str
+    goal: str
+    project_id: str | None
+    project_name: str | None
+    lead_agent_id: Id
+    status: RunStatus
+    state: RunState
+    created_at: Timestamp
+    updated_at: Timestamp
+    ended_at: Timestamp | None
+    team: MissionDetailTeam
+    cost: Cost
+    run: Run
+    workers: list[RunSummary]
+    project: Project | None
+
+
+class MissionDetail(_MissionDetailRequired, total=False):
+    wake: MissionDetailWake
+
+
+class _MissionDetailTeamRequired(TypedDict):
+    workers: int
+
+
+class MissionDetailTeam(_MissionDetailTeamRequired, total=False):
+    waiting: int
+
+
+class Project(TypedDict):
+    id: str
+    slug: str
+    name: str
+    description: str | None
+    folder: str
+    created_at: Timestamp
+    updated_at: Timestamp
+
+
+class _MissionDetailWakeRequired(TypedDict):
+    trigger_id: str
+    why: str
+    at: str | None
+
+
+class MissionDetailWake(_MissionDetailWakeRequired, total=False):
+    pull_requests: list[MissionDetailWakePullRequestsItem]
+
+
+class MissionDetailWakePullRequestsItem(TypedDict):
+    repository: str
+    number: int
+
+
+GetMissionResponse: TypeAlias = "MissionDetail"
+
+
+ListMissionsResponse: TypeAlias = "MissionList"
+
+
+class MissionList(TypedDict):
+    missions: list[MissionSummary]
+    teams_enabled: bool
+
+
+class _MissionSummaryRequired(TypedDict):
+    id: Id
+    run_id: Id
+    title: str
+    goal: str
+    project_id: str | None
+    project_name: str | None
+    lead_agent_id: Id
+    status: RunStatus
+    state: RunState
+    created_at: Timestamp
+    updated_at: Timestamp
+    ended_at: Timestamp | None
+    team: MissionSummaryTeam
+    cost: Cost
+    run: RunSummary
+
+
+class MissionSummary(_MissionSummaryRequired, total=False):
+    wake: MissionSummaryWake
+
+
+class _MissionSummaryTeamRequired(TypedDict):
+    workers: int
+
+
+class MissionSummaryTeam(_MissionSummaryTeamRequired, total=False):
+    waiting: int
+
+
+class _MissionSummaryWakeRequired(TypedDict):
+    trigger_id: str
+    why: str
+    at: str | None
+
+
+class MissionSummaryWake(_MissionSummaryWakeRequired, total=False):
+    pull_requests: list[MissionSummaryWakePullRequestsItem]
+
+
+class MissionSummaryWakePullRequestsItem(TypedDict):
+    repository: str
+    number: int
+
+
+StopMissionResponse: TypeAlias = "MissionStopResult"
+
+
+class _MissionStopResultRequired(TypedDict):
+    id: Id
+    run_id: Id
+    stopped: bool
+    status: RunStatus
+    state: RunState
+
+
+class MissionStopResult(_MissionStopResultRequired, total=False):
+    wakes_ended: int
+
+
 class GetObservationsResponse(TypedDict):
     connectors: list[GetObservationsResponseConnectorsItem]
     sessions: list[GetObservationsResponseSessionsItem]
@@ -11037,6 +11235,52 @@ class GetObservationsResponseLimits(TypedDict):
     receipt_window_seconds: int
     session_retention_days: int
     usage_retention_days: int
+
+
+CreateProjectBody: TypeAlias = "ProjectCreate"
+
+
+class _ProjectCreateRequired(TypedDict):
+    name: str
+
+
+class ProjectCreate(_ProjectCreateRequired, total=False):
+    slug: str
+    description: str | None
+
+
+CreateProjectResponse: TypeAlias = "Project"
+
+
+ListProjectFilesResponse: TypeAlias = "ProjectFileList"
+
+
+class ProjectFileList(TypedDict):
+    project_id: str
+    files: list[ProjectFileListFilesItem]
+    complete: bool
+    truncated: bool
+
+
+class _ProjectFileListFilesItemRequired(TypedDict):
+    path: str
+    size_bytes: int
+    modified_at: Timestamp
+
+
+class ProjectFileListFilesItem(_ProjectFileListFilesItemRequired, total=False):
+    content_type: str | None
+    unreadable: Literal[True]
+
+
+GetProjectResponse: TypeAlias = "Project"
+
+
+ListProjectsResponse: TypeAlias = "ProjectList"
+
+
+class ProjectList(TypedDict):
+    projects: list[Project]
 
 
 class ListRevisionsResponse(TypedDict):
@@ -11234,6 +11478,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     workflow_first: bool
     learning: Literal["use"]
     repo: str
+    project_id: str
     archil_disk: RunCreateInlineArchilDisk
     hold: bool
     hold_minutes: int
@@ -12088,6 +12333,7 @@ class RunCreate(_RunCreateRequired, total=False):
     workflow_first: bool
     learning: Literal["use"] | RunCreateLearning
     repo: str
+    project_id: str
     archil_disk: RunCreateArchilDisk
     hold: bool
     hold_minutes: int
@@ -17346,7 +17592,16 @@ OPERATIONS: dict[str, Operation] = {
     "getMcpPrivateHosts": Operation(method="GET", path="/settings/mcp-servers/oauth/private-hosts", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "refreshMcpServer": Operation(method="POST", path="/settings/mcp-servers/{name}/refresh", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "saveMcpServer": Operation(method="PUT", path="/settings/mcp-servers/{name}", path_params=("name",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=True, public_fields=("url", "auth.type"), tagged=False),
+    "createMission": Operation(method="POST", path="/missions", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "getMission": Operation(method="GET", path="/missions/{mission_id}", path_params=("mission_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listMissions": Operation(method="GET", path="/missions", path_params=(), multi_segment=(), query=("project_id",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "stopMission": Operation(method="POST", path="/missions/{mission_id}/stop", path_params=("mission_id",), multi_segment=(), query=("last_message_id",), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getObservations": Operation(method="GET", path="/observations", path_params=(), multi_segment=(), query=("days", "session_id"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "createProject": Operation(method="POST", path="/projects", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "listProjectFiles": Operation(method="GET", path="/projects/{project_id}/files", path_params=("project_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getProject": Operation(method="GET", path="/projects/{project_id}", path_params=("project_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listProjects": Operation(method="GET", path="/projects", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "readProjectFile": Operation(method="GET", path="/projects/{project_id}/files/{path}", path_params=("project_id", "path"), multi_segment=("path",), query=("download", "cut"), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "listRevisions": Operation(method="GET", path="/agents/{agent_id}/revisions", path_params=("agent_id",), multi_segment=(), query=("limit", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "setCurrent": Operation(method="POST", path="/agents/{agent_id}/current", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getRevisionSkills": Operation(method="GET", path="/agents/{agent_id}/revisions/{revision}/skills", path_params=("agent_id", "revision"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -18152,12 +18407,60 @@ class McpServersResource(Group):
         return self._call("saveMcpServer", (name,), body, None, timeout=timeout)
 
 
+class MissionsResource(Group):
+    """client.missions: one method per operation."""
+
+    def create(self, body: CreateMissionBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> CreateMissionResponse:
+        """Start a mission (POST /missions)."""
+        return self._call("createMission", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+
+    def get(self, mission_id: str, *, timeout: float | None = None) -> GetMissionResponse:
+        """Get one mission (GET /missions/{mission_id})."""
+        return self._call("getMission", (mission_id,), None, None, timeout=timeout)
+
+    def list(self, *, project_id: str | None = None, timeout: float | None = None) -> ListMissionsResponse:
+        """List missions (GET /missions)."""
+        return self._call("listMissions", (), None, {"project_id": project_id}, timeout=timeout)
+
+    def stop(self, mission_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, timeout: float | None = None) -> StopMissionResponse:
+        """Stop a mission (POST /missions/{mission_id}/stop)."""
+        return self._call("stopMission", (mission_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id}, timeout=timeout)
+
+
 class ObservationsResource(Group):
     """client.observations: one method per operation."""
 
     def get_observations(self, *, days: int | None = None, session_id: str | None = None, timeout: float | None = None) -> GetObservationsResponse:
         """Read activity and token usage reported by externally running agents (GET /observations)."""
         return self._call("getObservations", (), None, {"days": days, "session_id": session_id}, timeout=timeout)
+
+
+class ProjectsResource(Group):
+    """client.projects: one method per operation."""
+
+    def create(self, body: CreateProjectBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> CreateProjectResponse:
+        """Create a named local project (POST /projects)."""
+        return self._call("createProject", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+
+    def files(self, project_id: str, *, timeout: float | None = None) -> ListProjectFilesResponse:
+        """List files in a project folder (GET /projects/{project_id}/files)."""
+        return self._call("listProjectFiles", (project_id,), None, None, timeout=timeout)
+
+    def get(self, project_id: str, *, timeout: float | None = None) -> GetProjectResponse:
+        """Read one named project (GET /projects/{project_id})."""
+        return self._call("getProject", (project_id,), None, None, timeout=timeout)
+
+    def list(self, *, timeout: float | None = None) -> ListProjectsResponse:
+        """List named local projects (GET /projects)."""
+        return self._call("listProjects", (), None, None, timeout=timeout)
+
+    @overload
+    def read_file(self, project_id: str, path: str, *, download: Literal[0, 1] | None = None, cut: Literal["server", "run"] | None = None, stream: Literal[False] = False, timeout: float | None = None) -> bytes: ...
+    @overload
+    def read_file(self, project_id: str, path: str, *, download: Literal[0, 1] | None = None, cut: Literal["server", "run"] | None = None, stream: Literal[True], timeout: float | None = None) -> StreamedResponse: ...
+    def read_file(self, project_id: str, path: str, *, download: Literal[0, 1] | None = None, cut: Literal["server", "run"] | None = None, stream: bool = False, timeout: float | None = None) -> bytes | StreamedResponse:
+        """Read one file in a project folder (GET /projects/{project_id}/files/{path})."""
+        return self._call("readProjectFile", (project_id, path), None, {"download": download, "cut": cut}, timeout=timeout, stream=stream)
 
 
 class RevisionsResource(Group):
@@ -18544,7 +18847,9 @@ class Resources:
     learning: LearningResource
     local: LocalResource
     mcp_servers: McpServersResource
+    missions: MissionsResource
     observations: ObservationsResource
+    projects: ProjectsResource
     revisions: RevisionsResource
     rollouts: RolloutsResource
     sdk_runs: SdkRunsResource
@@ -18572,7 +18877,9 @@ class Resources:
         self.learning = LearningResource(call)
         self.local = LocalResource(call)
         self.mcp_servers = McpServersResource(call)
+        self.missions = MissionsResource(call)
         self.observations = ObservationsResource(call)
+        self.projects = ProjectsResource(call)
         self.revisions = RevisionsResource(call)
         self.rollouts = RolloutsResource(call)
         self.sdk_runs = SdkRunsResource(call)

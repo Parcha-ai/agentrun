@@ -19,7 +19,9 @@ type NoLimit =
   // Extra time for this run alone. A worker starts without its lead's grant.
   | "commandSeconds"
   // What a lead may start and hold open: a worker starts nobody.
-  | "teamBounds";
+  | "teamBounds"
+  // Named project folder (inherited by workers in trigger-targets.ts) and mission metadata on the lead.
+  | "project" | "mission";
 
 type Classified<Field extends MustHold | NoLimit> = Field;
 export type TeamLaunchFields = Classified<keyof RunLaunch>;

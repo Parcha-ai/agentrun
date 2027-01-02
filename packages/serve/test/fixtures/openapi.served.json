@@ -40,6 +40,15 @@
         "GET /capacity",
         "GET /wrapped",
         "GET /kept-computers",
+        "GET /projects",
+        "POST /projects",
+        "GET /projects/{project_id}",
+        "GET /projects/{project_id}/files",
+        "GET /projects/{project_id}/files/{path}",
+        "GET /missions",
+        "POST /missions",
+        "GET /missions/{mission_id}",
+        "POST /missions/{mission_id}/stop",
         "POST /runs/{run_id}/kept-computer/until",
         "POST /runs/{run_id}/kept-computer/end",
         "GET /runs/{run_id}/graph",
@@ -404,6 +413,7 @@
         "RunCreate.workflow_first",
         "RunCreate.learning",
         "RunCreate.repo",
+        "RunCreate.project_id",
         "RunCreate.archil_disk",
         "RunCreate.hold",
         "RunCreate.hold_minutes",
@@ -459,6 +469,8 @@
         "Run.wake_missed",
         "Run.wake_held",
         "Run.team",
+        "Run.project_id",
+        "Run.mission",
         "Run.waiting",
         "Run.paid_calls_refused",
         "Run.after_message_id",
@@ -500,6 +512,8 @@
         "RunSummary.wake_missed",
         "RunSummary.wake_held",
         "RunSummary.team",
+        "RunSummary.project_id",
+        "RunSummary.mission",
         "RunSummary.computer",
         "RunSummary.sdk",
         "RunSummary.cli_learning",
@@ -6681,6 +6695,584 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/projects": {
+      "get": {
+        "x-agentrun-serve": "projects/1",
+        "operationId": "listProjects",
+        "tags": [
+          "projects"
+        ],
+        "summary": "List named local projects",
+        "description": "Lists all persistent local projects in this workspace, newest first.",
+        "responses": {
+          "200": {
+            "description": "The projects.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      },
+      "post": {
+        "x-agentrun-serve": "projects/1",
+        "operationId": "createProject",
+        "tags": [
+          "projects"
+        ],
+        "summary": "Create a named local project",
+        "description": "Creates a persistent local project under `<data>/projects/<slug>/` and stores its metadata.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The created project.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/projects/{project_id}": {
+      "get": {
+        "x-agentrun-serve": "projects/1",
+        "operationId": "getProject",
+        "tags": [
+          "projects"
+        ],
+        "summary": "Read one named project",
+        "description": "Returns metadata for one named project by its slug.",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "description": "The project's slug identifier.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "description": "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters."
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The project.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/projects/{project_id}/files": {
+      "get": {
+        "x-agentrun-serve": "projects/1",
+        "operationId": "listProjectFiles",
+        "tags": [
+          "projects"
+        ],
+        "summary": "List files in a project folder",
+        "description": "Lists regular files under the project's folder without following symbolic links or exposing hidden dotfiles.",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "description": "The project's slug identifier.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "description": "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters."
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The project files.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFileList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/projects/{project_id}/files/{path}": {
+      "get": {
+        "x-agentrun-serve": "projects/1",
+        "operationId": "readProjectFile",
+        "tags": [
+          "projects"
+        ],
+        "summary": "Read one file in a project folder",
+        "description": "Reads one file from the project folder. Supports `?download=1` for attachment disposition and `?cut=server|run` for redacted text reads.",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "description": "The project's slug identifier.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "description": "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters."
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "description": "A path relative to the project folder. Segments are separated by `/` and percent-encoded.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "required": false,
+            "description": "`1` forces a download.",
+            "schema": {
+              "type": "integer",
+              "enum": [
+                0,
+                1
+              ],
+              "default": 0
+            }
+          },
+          {
+            "name": "cut",
+            "in": "query",
+            "required": false,
+            "description": "`server` or `run` returns text redacted of server secrets.",
+            "schema": {
+              "enum": [
+                "server",
+                "run"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The file contents.",
+            "headers": {
+              "Content-Disposition": {
+                "$ref": "#/components/headers/ContentDisposition"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/NoSniff"
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/octet-stream"
+                }
+              },
+              "*/*": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/missions": {
+      "get": {
+        "x-agentrun-serve": "missions/1",
+        "operationId": "listMissions",
+        "tags": [
+          "missions"
+        ],
+        "summary": "List missions",
+        "description": "Lists missions started in this workspace, newest first, optionally filtered by `project_id`.",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "description": "Filter missions to one project slug.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "description": "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters."
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The missions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MissionList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      },
+      "post": {
+        "x-agentrun-serve": "missions/1",
+        "operationId": "createMission",
+        "tags": [
+          "missions"
+        ],
+        "summary": "Start a mission",
+        "description": "Ensures the built-in `specialist` and `team-lead` agents exist and starts a native team-lead run for the mission goal.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MissionCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The started mission.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MissionDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/missions/{mission_id}": {
+      "get": {
+        "x-agentrun-serve": "missions/1",
+        "operationId": "getMission",
+        "tags": [
+          "missions"
+        ],
+        "summary": "Get one mission",
+        "description": "Returns a mission with its live lead run, team metadata, workers, and optional project.",
+        "parameters": [
+          {
+            "name": "mission_id",
+            "in": "path",
+            "required": true,
+            "description": "The mission id (same as its lead run id).",
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The mission.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MissionDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/missions/{mission_id}/stop": {
+      "post": {
+        "x-agentrun-serve": "missions/1",
+        "operationId": "stopMission",
+        "tags": [
+          "missions"
+        ],
+        "summary": "Stop a mission",
+        "description": "Stops the mission's lead run, puts its wakes to rest, and stops all open specialist workers.",
+        "parameters": [
+          {
+            "name": "mission_id",
+            "in": "path",
+            "required": true,
+            "description": "The mission id (same as its lead run id).",
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "name": "last_message_id",
+            "in": "query",
+            "required": false,
+            "description": "The id of the newest message you know the mission lead holds, or `none` when it has taken no message since its start. Returns `412 precondition_failed` if a newer message arrived.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Stop requested for the mission and its team.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MissionStopResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
           }
         },
         "x-agentrun-audience": "customer"
@@ -71235,9 +71827,9 @@
                     "uniqueItems": true,
                     "items": {
                       "type": "string",
-                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+                      "pattern": "^(\\*|[A-Za-z0-9][A-Za-z0-9._-]{0,127})$"
                     },
-                    "description": "An agent's own setting on team only, never the server's or a run's: the ids of the agents its runs may start, with AGENTRUN_RUN_TEAMS on. Each is another agent of the same workspace, never itself. A start is refused when that agent's revision grants anything this one's run lacks: a tool, an MCP server, another computer, a weaker approval, a sign-in. Left out: its runs start none.",
+                    "description": "An agent's own setting on team only, never the server's or a run's: the ids of the agents its runs may start, or \"*\" for any non-self, non-lead agent in the same workspace, with AGENTRUN_RUN_TEAMS on. Each explicit id is another agent of the same workspace, never itself. A start is refused when that agent's revision grants anything this one's run lacks: a tool, an MCP server, another computer, a weaker approval, a sign-in. Left out: its runs start none.",
                     "x-agentrun-serve": "runteams/1"
                   }
                 }
@@ -74049,6 +74641,12 @@
             "description": "The GitHub repository (`owner/name`) this run reaches: the one its GitHub App token is made for, so its github MCP calls are scoped to it. It must be one the agent is bound to (a repository its GitHub triggers' `accept` names on `/repository/full_name`); another is 422 at `repo` in words naming the repositories it is bound to. Absent: the agent's repository when it is bound to exactly one and the first message names none; otherwise the repository a `https://github.com/<owner>/<repo>` URL in the first message names. A run a trigger starts takes its repository from its event, and `repo` there is 422.",
             "x-agentrun-serve": "runrepo/1"
           },
+          "project_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "description": "Optional local project slug whose shared folder is seeded into `project/` for this run and any team workers it starts, and synced back when turns finish.",
+            "x-agentrun-serve": "projects/1"
+          },
           "archil_disk": {
             "type": "object",
             "additionalProperties": false,
@@ -76231,8 +76829,8 @@
             "properties": {
               "workers": {
                 "type": "integer",
-                "minimum": 1,
-                "description": "On a lead: how many workers it has started that have a run, whether still open or ended. The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run."
+                "minimum": 0,
+                "description": "On a lead: how many workers it has started that have a run, whether still open or ended (0 on a mission lead before its first worker starts). The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run."
               },
               "waiting": {
                 "type": "integer",
@@ -76250,6 +76848,51 @@
             },
             "description": "On a run that leads a team (the tool `team`) and on its workers: how many workers it started, or whose worker it is. By the server's own record of the start, never by a label: a caller may have written one while the server had teams off. Absent on any other run, on a server without AGENTRUN_RUN_TEAMS=1, and in a shared run.",
             "x-agentrun-serve": "runteam/1"
+          },
+          "project_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "description": "The named project slug attached to this run, when started in a project.",
+            "x-agentrun-serve": "projects/1"
+          },
+          "mission": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "title",
+              "goal",
+              "project_id",
+              "lead_agent_id",
+              "created_at"
+            ],
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "goal": {
+                "type": "string"
+              },
+              "project_id": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                    "description": "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "lead_agent_id": {
+                "$ref": "#/components/schemas/Id"
+              },
+              "created_at": {
+                "$ref": "#/components/schemas/Timestamp"
+              }
+            },
+            "description": "Mission metadata attached to a native team-lead run.",
+            "x-agentrun-serve": "missions/1"
           },
           "waiting": {
             "type": "object",
@@ -79004,8 +79647,8 @@
             "properties": {
               "workers": {
                 "type": "integer",
-                "minimum": 1,
-                "description": "On a lead: how many workers it has started that have a run, whether still open or ended. The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run."
+                "minimum": 0,
+                "description": "On a lead: how many workers it has started that have a run, whether still open or ended (0 on a mission lead before its first worker starts). The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run."
               },
               "waiting": {
                 "type": "integer",
@@ -79023,6 +79666,51 @@
             },
             "description": "On a run that leads a team (the tool `team`) and on its workers: how many workers it started, or whose worker it is. By the server's own record of the start, never by a label: a caller may have written one while the server had teams off. Absent on any other run, on a server without AGENTRUN_RUN_TEAMS=1, and in a shared run.",
             "x-agentrun-serve": "runteam/1"
+          },
+          "project_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "description": "The named project slug attached to this run, when started in a project.",
+            "x-agentrun-serve": "projects/1"
+          },
+          "mission": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "title",
+              "goal",
+              "project_id",
+              "lead_agent_id",
+              "created_at"
+            ],
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "goal": {
+                "type": "string"
+              },
+              "project_id": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                    "description": "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "lead_agent_id": {
+                "$ref": "#/components/schemas/Id"
+              },
+              "created_at": {
+                "$ref": "#/components/schemas/Timestamp"
+              }
+            },
+            "description": "Mission metadata attached to a native team-lead run.",
+            "x-agentrun-serve": "missions/1"
           },
           "computer": {
             "type": "object",
@@ -83070,6 +83758,645 @@
         "description": "For a per-run Composio server (saved through the Composio preset with `user_id` \"per_run\"): the Composio account this run's calls of it run as. The server's Composio key stays its own; no headers.",
         "x-agentrun-serve": "composioperrun/1"
       },
+      "Project": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "slug",
+          "name",
+          "description",
+          "folder",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "description": "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters."
+          },
+          "slug": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "description": "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "folder": {
+            "type": "string",
+            "description": "Relative folder label under the server's data directory."
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        },
+        "description": "A persistent local named project shared across runs and missions.",
+        "x-agentrun-serve": "projects/1"
+      },
+      "ProjectCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "description": "Human-readable project name."
+          },
+          "slug": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "description": "Optional explicit slug; generated from name when omitted."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 2000,
+            "description": "Optional project summary shown to runs and missions."
+          }
+        },
+        "x-agentrun-serve": "projects/1"
+      },
+      "ProjectList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "projects"
+        ],
+        "properties": {
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Project"
+            }
+          }
+        },
+        "x-agentrun-serve": "projects/1"
+      },
+      "ProjectFileList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "project_id",
+          "files",
+          "complete",
+          "truncated"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "description": "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path",
+                "size_bytes",
+                "modified_at"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Relative to the agent's home, `/` between segments."
+                },
+                "size_bytes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "modified_at": {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                "content_type": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "unreadable": {
+                  "type": "boolean",
+                  "const": true,
+                  "description": "Present when this server cannot read the file (another user made it private): reading it answers 403 `system_file_forbidden` with `details.reason` `unreadable`."
+                }
+              }
+            }
+          },
+          "complete": {
+            "type": "boolean",
+            "description": "True when the project folder is read on this server's disk."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when the listing reached the server's file or depth limit."
+          }
+        },
+        "x-agentrun-serve": "projects/1"
+      },
+      "MissionMeta": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "title",
+          "goal",
+          "project_id",
+          "lead_agent_id",
+          "created_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "project_id": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "description": "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lead_agent_id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        },
+        "description": "Mission metadata attached to a native team-lead run.",
+        "x-agentrun-serve": "missions/1"
+      },
+      "MissionCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "goal"
+        ],
+        "properties": {
+          "goal": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20000,
+            "description": "The mission goal for the team lead and specialist agents."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "description": "Optional short title; derived from goal when omitted."
+          },
+          "project_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "description": "Optional project slug whose shared folder is mounted into the mission lead and its workers."
+          },
+          "agent_id": {
+            "$ref": "#/components/schemas/Id",
+            "description": "Optional custom lead agent id with team enabled; defaults to the built-in team-lead agent."
+          },
+          "effort": {
+            "$ref": "#/components/schemas/Effort"
+          },
+          "max_cost_usd": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "file_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Id"
+            }
+          },
+          "labels": {
+            "type": "object",
+            "maxProperties": 16,
+            "propertyNames": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$"
+            },
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "x-agentrun-serve": "runlabels/1"
+          }
+        },
+        "x-agentrun-serve": "missions/1"
+      },
+      "MissionSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "run_id",
+          "title",
+          "goal",
+          "project_id",
+          "project_name",
+          "lead_agent_id",
+          "status",
+          "state",
+          "created_at",
+          "updated_at",
+          "ended_at",
+          "team",
+          "cost",
+          "run"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "run_id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "title": {
+            "type": "string"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "project_id": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "description": "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lead_agent_id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunStatus"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RunState"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "ended_at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "team": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "workers"
+            ],
+            "properties": {
+              "workers": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Number of specialist workers started by the team lead."
+              },
+              "waiting": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Workers waiting on a person while the lead is at rest."
+              }
+            }
+          },
+          "cost": {
+            "$ref": "#/components/schemas/Cost"
+          },
+          "run": {
+            "$ref": "#/components/schemas/RunSummary"
+          },
+          "wake": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "trigger_id",
+              "why",
+              "at"
+            ],
+            "properties": {
+              "trigger_id": {
+                "type": "string",
+                "description": "The wake: a trigger the run set on itself. DELETE /triggers/{trigger_id} takes it away, and the run can't set it again until a person writes to it."
+              },
+              "why": {
+                "type": "string",
+                "description": "The run's own reason, cut of every secret as its other words are."
+              },
+              "at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When it comes; null for one that waits on an event."
+              },
+              "pull_requests": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "repository",
+                    "number"
+                  ],
+                  "properties": {
+                    "repository": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$",
+                      "description": "owner/name"
+                    },
+                    "number": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                },
+                "description": "Every pull request the run's live wakes wait for, as the run named it, also while the next wake is one set for a time. Absent when it waits for none.",
+                "x-agentrun-serve": "runwake/2"
+              }
+            },
+            "description": "On a run that will wake by itself, a completed one or one whose turn failed or broke off and that its wake opens again, or one that its launch hook's host paused or whose model key is spent: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
+            "x-agentrun-serve": "runwake/1"
+          }
+        },
+        "x-agentrun-serve": "missions/1"
+      },
+      "MissionDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "run_id",
+          "title",
+          "goal",
+          "project_id",
+          "project_name",
+          "lead_agent_id",
+          "status",
+          "state",
+          "created_at",
+          "updated_at",
+          "ended_at",
+          "team",
+          "cost",
+          "run",
+          "workers",
+          "project"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "run_id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "title": {
+            "type": "string"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "project_id": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "description": "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lead_agent_id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunStatus"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RunState"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "ended_at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "team": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "workers"
+            ],
+            "properties": {
+              "workers": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Number of specialist workers started by the team lead."
+              },
+              "waiting": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Workers waiting on a person while the lead is at rest."
+              }
+            }
+          },
+          "cost": {
+            "$ref": "#/components/schemas/Cost"
+          },
+          "run": {
+            "$ref": "#/components/schemas/Run"
+          },
+          "workers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunSummary"
+            }
+          },
+          "project": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Project"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "wake": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "trigger_id",
+              "why",
+              "at"
+            ],
+            "properties": {
+              "trigger_id": {
+                "type": "string",
+                "description": "The wake: a trigger the run set on itself. DELETE /triggers/{trigger_id} takes it away, and the run can't set it again until a person writes to it."
+              },
+              "why": {
+                "type": "string",
+                "description": "The run's own reason, cut of every secret as its other words are."
+              },
+              "at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When it comes; null for one that waits on an event."
+              },
+              "pull_requests": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "repository",
+                    "number"
+                  ],
+                  "properties": {
+                    "repository": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$",
+                      "description": "owner/name"
+                    },
+                    "number": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                },
+                "description": "Every pull request the run's live wakes wait for, as the run named it, also while the next wake is one set for a time. Absent when it waits for none.",
+                "x-agentrun-serve": "runwake/2"
+              }
+            },
+            "description": "On a run that will wake by itself, a completed one or one whose turn failed or broke off and that its wake opens again, or one that its launch hook's host paused or whose model key is spent: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
+            "x-agentrun-serve": "runwake/1"
+          }
+        },
+        "x-agentrun-serve": "missions/1"
+      },
+      "MissionList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "missions",
+          "teams_enabled"
+        ],
+        "properties": {
+          "missions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MissionSummary"
+            }
+          },
+          "teams_enabled": {
+            "type": "boolean",
+            "description": "Whether native teams and wakes are enabled on this server."
+          }
+        },
+        "x-agentrun-serve": "missions/1"
+      },
+      "MissionStopResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "run_id",
+          "stopped",
+          "status",
+          "state"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "run_id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "stopped": {
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunStatus"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RunState"
+          },
+          "wakes_ended": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "x-agentrun-serve": "missions/1"
+      },
       "ExternalRef": {
         "type": "object",
         "additionalProperties": false,
@@ -83794,6 +85121,12 @@
             "pattern": "^[^/\\s]+/[^/\\s]+$",
             "description": "The GitHub repository (`owner/name`) this run reaches: the one its GitHub App token is made for, so its github MCP calls are scoped to it. It must be one the agent is bound to (a repository its GitHub triggers' `accept` names on `/repository/full_name`); another is 422 at `repo` in words naming the repositories it is bound to. Absent: the agent's repository when it is bound to exactly one and the first message names none; otherwise the repository a `https://github.com/<owner>/<repo>` URL in the first message names. A run a trigger starts takes its repository from its event, and `repo` there is 422.",
             "x-agentrun-serve": "runrepo/1"
+          },
+          "project_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "description": "Optional local project slug whose shared folder is seeded into `project/` for this run and any team workers it starts, and synced back when turns finish.",
+            "x-agentrun-serve": "projects/1"
           },
           "archil_disk": {
             "type": "object",

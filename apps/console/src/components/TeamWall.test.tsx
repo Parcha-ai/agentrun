@@ -503,4 +503,25 @@ describe("the page of a run that leads a team", () => {
     await until(() => tab("Timeline"));
     expect(back()).toBeUndefined();
   });
+  it("opens a mission lead on the Team tab even before the first specialist worker spawns", async () => {
+    const missionLead = {
+      ...t.lead,
+      agent_id: "team-lead",
+      status: "working",
+      state: "working",
+      ended_at: null,
+      wake: undefined,
+      team: { workers: 0 },
+      mission: { title: "Ship Atlas", goal: "Deliver Atlas.", project_id: "atlas", lead_agent_id: "team-lead", created_at: t.lead.created_at },
+      project_id: "atlas",
+    } as Run;
+    await page(missionLead, []);
+    expect((await until(() => tab("Team 0"))).getAttribute("aria-selected")).toBe("true");
+    expect(document.body.textContent).toContain("Team lead is planning and spinning up specialist agents");
+    expect(document.body.textContent).toContain("team lead");
+    expect(document.body.textContent).not.toMatch(/commander|mission control/i);
+    expect(button("Stop team")).toBeDefined();
+    const projectLink = [...document.querySelectorAll("a")].find((a) => a.getAttribute("href") === "#/projects/atlas");
+    expect(projectLink).toBeDefined();
+  });
 });

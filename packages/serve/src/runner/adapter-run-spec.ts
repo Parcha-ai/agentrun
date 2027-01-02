@@ -81,6 +81,7 @@ import { diskRecordings } from "../recordings-disk.js";
 import { attachedIn, runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
 import { takeEarlierFolder } from "./earlier-folder.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
+import { combinePromptNotes, prepareRunProject, projectPromptSection } from "./project-folder.js";
 import { handedSignInReadsBack, signInReads } from "../sign-ins-store.js";
 import { UNREADABLE_SIGN_IN } from "../run-view.js";
 import { durableWait } from "../workflow/pi-versions.js";
@@ -964,6 +965,12 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const kept = await keptBefore(deps.store.settings, claim, runRow.startedAt);
   if (!agentless && !(deps.sealKey === undefined && runnerSeam())) await takeEarlierFolder({ ...deps, log }, claim, runRow.agentId, launch, archil, letGo ? { signal: letGo } : {});
   if (!agentless && !kept && !(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, claim.runId, ws.workspace, filesToCopy(launch), messageText(launch.input), false, letGo ? { signal: letGo } : {});
+  const projectSession = !agentless && launch.project && !(deps.sealKey === undefined && runnerSeam())
+    ? await prepareRunProject(deps.store, deps.data, claim.runId, launch.project.id, ws.workspace, log)
+    : undefined;
+  if (projectSession) {
+    holds.hold({ project: { end: () => projectSession.syncBack(cut) } });
+  }
   // A later claim's folder may still be mounted by a computer the last one kept: a lay (an eval case's file too) that
   // has to write lets that computer go first (kept-folder.ts), its mount credential with it, as a claim whose computer
   // was turned off does (turnedOff).
@@ -1552,7 +1559,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const folder = tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined;
   // With the browser bound (its durable extension among the run's native ones), pi renders its section itself: the prompt
   // takes none of it, only the # Web line that points at it.
-  const system = systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, folder, tools.machine, tools.places, computer.packed), note: checkout?.note, instructions, web: webOn, ...(browsing ? { browser: { section: undefined } } : {}), outputSchema: body.outputSchema, changed: conversationOf(launch) !== undefined, learned: seeded });
+  const projectNote = launch.project ? projectPromptSection(launch.project) : undefined;
+  const system = systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, folder, tools.machine, tools.places, computer.packed), note: combinePromptNotes(checkout?.note, projectNote), instructions, web: webOn, ...(browsing ? { browser: { section: undefined } } : {}), outputSchema: body.outputSchema, changed: conversationOf(launch) !== undefined, learned: seeded });
 
   // The subagent tool, one of the session's own tools (no extension of its own): a child's tools are a subset of the
   // revision's grants (each by its session name: an MCP tool's wire name, the browser's registrations), its model the
@@ -1723,6 +1731,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // The end's metrics, from the run's journal, as the old per-run end path read them (metrics.ts runMetrics =
     // runs.ts storedMetrics). A pi run adds its effort, no model (metrics.ts).
     endPatch: async (_end, after) => {
+      if (!after && projectSession) await projectSession.syncBack(cut);
       // Read through the claim at the end; read again after it (end-repair.ts), its claim let go, apart from it.
       const journal = after ? (deps.store.readJournal(claim.runId) as unknown as Journal) : deps.journal(claim);
       // The root's entries and every conversation a task of the run owns (a subagent's): a child's requests are the run's.

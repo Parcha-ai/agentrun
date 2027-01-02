@@ -383,6 +383,32 @@ export function heroes(): RunStory[] {
   ];
 }
 
+// ---- The sample mission --------------------------------------------------------------------------------------------
+
+/** The server's own team lead, which runs the missions: not one of Larkspur's agents, so not listed with them. */
+export const TEAM_LEAD: DemoAgent = {
+  id: "team-lead", name: "Team lead", kind: "agentic", harness: "pi", model: MODELS.default, madeDaysAgo: 2,
+  description: "Coordinates a team of specialist agents to complete a mission goal from start to finish.",
+  instructions: "You are the team lead for this mission. You coordinate specialist agents to achieve the user's goal.",
+  tools: ["team", "wake", "ask_person", "read", "write", "edit"], notes: [null],
+};
+/** The Q3 launch project's files, which the mission's lead reads in its run. */
+export const LAUNCH_BRIEF_MD = "# Q3 launch brief\n\nCoordinate documentation, pricing review, and support readiness before release.\n";
+export const LAUNCH_CHECKLIST_MD = "- [x] Confirm launch scope\n- [ ] Publish release notes\n- [ ] Verify onboarding walkthrough\n";
+export const LAUNCH_GOAL = "Review the Q3 launch brief in project/brief.md and coordinate specialist agents to finish the checklist.";
+/** The mission's run. No worker starts in the demo, so its lead ends with the work it would hand out, and says so. */
+export const LAUNCH_MISSION: RunStory = {
+  id: "demo-run-launch-mission", agent: TEAM_LEAD.id, title: "Prepare Q3 launch deliverables", startAgo: 35 * MIN, input: { content: LAUNCH_GOAL }, usd: 0.0386,
+  beats: [
+    { k: "user", text: LAUNCH_GOAL },
+    { k: "think", text: "I'll read the brief and the checklist before I start anyone, so each specialist agent gets one clear piece of work." },
+    { k: "tool", tool: "read", label: "Read project/brief.md", input: "project/brief.md", result: LAUNCH_BRIEF_MD, ms: 300 },
+    { k: "tool", tool: "read", label: "Read project/checklist.md", input: "project/checklist.md", result: LAUNCH_CHECKLIST_MD, ms: 300 },
+    { k: "think", text: "Two lines of the checklist are open, and neither waits for the other. The brief also asks for a pricing review and support readiness, which the checklist leaves out." },
+    { k: "final", text: "Four pieces of work are left, one for each specialist agent: the release notes, the onboarding walkthrough, the pricing review, and support readiness. Demo mode starts no specialist agents, so this team stays empty. Turn demo mode off in Settings → Demo to run a mission for real." },
+  ],
+};
+
 /** The month's other runs: what each agent did day by day, the same at every load. Newest first is the backend's order;
  *  these come oldest first. */
 export function history(opened: number, days = 30): RunStory[] {

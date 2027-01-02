@@ -27,6 +27,15 @@ export const HELD_COMPUTER_ROUTES = [
  *  them an API-only server serves, to its token and in a workspace (API_ONLY_ROUTES, WORKSPACE_ROUTES). */
 export const SCRIPT_ROUTES = ["startScript", "answerScript", "stopScript"] as const;
 
+/** Named Projects and Missions over native teams + wakes: workspace-scoped and served on Mode 1 local-disk servers
+ *  (including single-host `server-and-runner` with `--no-runner` sharing `--data`). Under `AGENTRUN_SHARED_STORE=1` or
+ *  Archil Mode 2 (separate-disk servers or runners), local project routes and `project_id` return `501 unsupported_here`
+ *  (`refuseLocalProjects`), while missions without `project_id` stay served. */
+export const PROJECT_MISSION_ROUTES = [
+  "listProjects", "createProject", "getProject", "listProjectFiles", "readProjectFile",
+  "listMissions", "createMission", "getMission", "stopMission",
+] as const;
+
 /** The routes (server.ts ROUTES, by name) an API-only server serves. Past a run's own, why each group is here:
  *  - a run's hosted machine fetches computerd with the token its create minted, not the server's;
  *  - the computers list and the Archil settings are read before a launch, naming keys, never a value;
@@ -101,6 +110,7 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "pairEmbeddedDevice", // The code is the credential, accepted only with an embedded grant.
   ...HELD_COMPUTER_ROUTES,
   ...SCRIPT_ROUTES,
+  ...PROJECT_MISSION_ROUTES,
   "createRun", "createInlineRun", "createMediaRun", "getComputerDaemon",
   "getRunComputer", "takeOverRunComputer", "handBackRunComputer", "createRunComputerViewer",
   "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "deleteWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile", "importWorkspaceDiskFolder", "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin",
@@ -360,6 +370,7 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
 export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   ...HELD_COMPUTER_ROUTES,
   ...SCRIPT_ROUTES,
+  ...PROJECT_MISSION_ROUTES,
   "getCaller", "listAllRuns", "listRuns", "listKeptComputers", "endKeptComputer", "extendKeptComputer", "getRun", "getTimeline", "listRunFiles", "listRunRecordings", "readRunFile", "getRunExport",
   "listAgents", "getAgent", "listRevisions", "listAgentPanes", "createAgent", "updateDefinition", "setCurrent",
   "archiveAgent", "unarchiveAgent", "deleteAgent",

@@ -1230,8 +1230,8 @@ const FAL_ONLY_LISTED = {
 };
 /** runteams/1: the agents a lead's runs may start, on team in an agent's own tool settings (team-list.ts). */
 const TEAM_LIST = {
-  type: "array", minItems: 1, maxItems: TEAM_AGENTS_MAX, uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
-  description: `An agent's own setting on team only, never the server's or a run's: the ids of the agents its runs may start, with AGENTRUN_RUN_TEAMS on. Each is another agent of the same workspace, never itself. A start is refused when that agent's revision grants anything this one's run lacks: a tool, an MCP server, another computer, a weaker approval, a sign-in. Left out: its runs start none.`,
+  type: "array", minItems: 1, maxItems: TEAM_AGENTS_MAX, uniqueItems: true, items: { type: "string", pattern: "^(\\*|[A-Za-z0-9][A-Za-z0-9._-]{0,127})$" },
+  description: `An agent's own setting on team only, never the server's or a run's: the ids of the agents its runs may start, or "*" for any non-self, non-lead agent in the same workspace, with AGENTRUN_RUN_TEAMS on. Each explicit id is another agent of the same workspace, never itself. A start is refused when that agent's revision grants anything this one's run lacks: a tool, an MCP server, another computer, a weaker approval, a sign-in. Left out: its runs start none.`,
   "x-agentrun-serve": "runteams/1",
 };
 /** An agent's own tool settings (definition.tool_settings): the map, with bash's policy, the email read tools' scope, the web tools' jev, an MCP tool's file setting, fal's models (and only_listed) and team's agents. */
@@ -2109,7 +2109,7 @@ const RUN_TEAM: Json = {
   additionalProperties: false,
   minProperties: 1,
   properties: {
-    workers: { type: "integer", minimum: 1, description: "On a lead: how many workers it has started that have a run, whether still open or ended. The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run." },
+    workers: { type: "integer", minimum: 0, description: "On a lead: how many workers it has started that have a run, whether still open or ended (0 on a mission lead before its first worker starts). The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run." },
     waiting: { type: "integer", minimum: 1, description: "On a lead that is not at work: how many of its workers only their person can move on (a question, an approval, a spend cap, a sign-in). Absent while another of them is at work, starting or asleep on a wake of its own: the team goes on by itself then." },
     lead: { type: "string", description: "On a worker, with `name`: the run that started it." },
     name: { type: "string", description: "On a worker, with `lead`: its name in its lead's team." },
@@ -3213,6 +3213,137 @@ const HOME_PATH = {
   description: "A path relative to the agent's home. It may hold `/` between segments, sent as is; each segment is percent-encoded. The server matches the rest of the URL after `/files/`.",
   schema: { type: "string", minLength: 1, maxLength: 1024 },
 };
+const PROJECT_SLUG_SCHEMA: Json = {
+  type: "string",
+  pattern: "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+  description: "Lowercase project slug: letters, digits, and hyphens, 1 to 64 characters.",
+};
+const PROJECT_ID_PARAM: Json = {
+  name: "project_id", in: "path", required: true,
+  description: "The project's slug identifier.",
+  schema: PROJECT_SLUG_SCHEMA,
+};
+const PROJECT_PATH_PARAM: Json = {
+  name: "path", in: "path", required: true,
+  description: "A path relative to the project folder. Segments are separated by `/` and percent-encoded.",
+  schema: { type: "string", minLength: 1, maxLength: 1024 },
+};
+const MISSION_ID_PARAM: Json = {
+  name: "mission_id", in: "path", required: true,
+  description: "The mission id (same as its lead run id).",
+  schema: ref("schemas/Id"),
+};
+const PROJECT_SCHEMA: Json = {
+  ...closed({
+    id: PROJECT_SLUG_SCHEMA,
+    slug: PROJECT_SLUG_SCHEMA,
+    name: { type: "string", minLength: 1, maxLength: 120 },
+    description: { type: ["string", "null"] },
+    folder: { type: "string", description: "Relative folder label under the server's data directory." },
+    created_at: ref("schemas/Timestamp"),
+    updated_at: ref("schemas/Timestamp"),
+  }, "A persistent local named project shared across runs and missions."),
+  "x-agentrun-serve": "projects/1",
+};
+const PROJECT_CREATE_SCHEMA: Json = {
+  type: "object", additionalProperties: false, required: ["name"],
+  properties: {
+    name: { type: "string", minLength: 1, maxLength: 120, description: "Human-readable project name." },
+    slug: { ...PROJECT_SLUG_SCHEMA, description: "Optional explicit slug; generated from name when omitted." },
+    description: { type: ["string", "null"], maxLength: 2000, description: "Optional project summary shown to runs and missions." },
+  },
+  "x-agentrun-serve": "projects/1",
+};
+const PROJECT_LIST_SCHEMA: Json = {
+  ...closed({ projects: { type: "array", items: ref("schemas/Project") } }),
+  "x-agentrun-serve": "projects/1",
+};
+const PROJECT_FILE_LIST_SCHEMA: Json = {
+  type: "object", additionalProperties: false, required: ["project_id", "files", "complete", "truncated"],
+  properties: {
+    project_id: PROJECT_SLUG_SCHEMA,
+    files: { type: "array", items: HOME_FILE },
+    complete: { type: "boolean", description: "True when the project folder is read on this server's disk." },
+    truncated: { type: "boolean", description: "True when the listing reached the server's file or depth limit." },
+  },
+  "x-agentrun-serve": "projects/1",
+};
+const MISSION_META_SCHEMA: Json = {
+  ...closed({
+    title: { type: "string" },
+    goal: { type: "string" },
+    project_id: { oneOf: [PROJECT_SLUG_SCHEMA, { type: "null" }] },
+    lead_agent_id: ref("schemas/Id"),
+    created_at: ref("schemas/Timestamp"),
+  }, "Mission metadata attached to a native team-lead run."),
+  "x-agentrun-serve": "missions/1",
+};
+const MISSION_TEAM_SCHEMA: Json = closedWith(
+  { workers: { type: "integer", minimum: 0, description: "Number of specialist workers started by the team lead." } },
+  { waiting: { type: "integer", minimum: 1, description: "Workers waiting on a person while the lead is at rest." } },
+);
+const MISSION_CREATE_SCHEMA: Json = {
+  type: "object", additionalProperties: false, required: ["goal"],
+  properties: {
+    goal: { type: "string", minLength: 1, maxLength: 20000, description: "The mission goal for the team lead and specialist agents." },
+    title: { type: "string", minLength: 1, maxLength: 80, description: "Optional short title; derived from goal when omitted." },
+    project_id: { ...PROJECT_SLUG_SCHEMA, description: "Optional project slug whose shared folder is mounted into the mission lead and its workers." },
+    agent_id: { ...ref("schemas/Id"), description: "Optional custom lead agent id with team enabled; defaults to the built-in team-lead agent." },
+    effort: ref("schemas/Effort"),
+    max_cost_usd: { type: "number", exclusiveMinimum: 0 },
+    file_ids: { type: "array", items: ref("schemas/Id") },
+    labels: RUN_LABELS,
+  },
+  "x-agentrun-serve": "missions/1",
+};
+const MISSION_BASE_REQUIRED: Record<string, Json> = {
+  id: ref("schemas/Id"),
+  run_id: ref("schemas/Id"),
+  title: { type: "string" },
+  goal: { type: "string" },
+  project_id: { oneOf: [PROJECT_SLUG_SCHEMA, { type: "null" }] },
+  project_name: { type: ["string", "null"] },
+  lead_agent_id: ref("schemas/Id"),
+  status: ref("schemas/RunStatus"),
+  state: ref("schemas/RunState"),
+  created_at: ref("schemas/Timestamp"),
+  updated_at: ref("schemas/Timestamp"),
+  ended_at: { oneOf: [ref("schemas/Timestamp"), { type: "null" }] },
+  team: MISSION_TEAM_SCHEMA,
+  cost: ref("schemas/Cost"),
+};
+const MISSION_SUMMARY_SCHEMA: Json = {
+  ...closedWith({ ...MISSION_BASE_REQUIRED, run: ref("schemas/RunSummary") }, { wake: RUN_WAKE }),
+  "x-agentrun-serve": "missions/1",
+};
+const MISSION_DETAIL_SCHEMA: Json = {
+  ...closedWith({
+    ...MISSION_BASE_REQUIRED,
+    run: ref("schemas/Run"),
+    workers: { type: "array", items: ref("schemas/RunSummary") },
+    project: { oneOf: [ref("schemas/Project"), { type: "null" }] },
+  }, { wake: RUN_WAKE }),
+  "x-agentrun-serve": "missions/1",
+};
+const MISSION_LIST_SCHEMA: Json = {
+  ...closed({
+    missions: { type: "array", items: ref("schemas/MissionSummary") },
+    teams_enabled: { type: "boolean", description: "Whether native teams and wakes are enabled on this server." },
+  }),
+  "x-agentrun-serve": "missions/1",
+};
+const MISSION_STOP_SCHEMA: Json = {
+  ...closedWith({
+    id: ref("schemas/Id"),
+    run_id: ref("schemas/Id"),
+    stopped: { type: "boolean" },
+    status: ref("schemas/RunStatus"),
+    state: ref("schemas/RunState"),
+  }, {
+    wakes_ended: { type: "integer", minimum: 1 },
+  }),
+  "x-agentrun-serve": "missions/1",
+};
 /** A path on a workspace's own disk, from its root (workspace-disk-files.ts). */
 const WORKSPACE_DISK_PATH = {
   name: "path", in: "path", required: true,
@@ -3606,6 +3737,96 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "The workspace's kept computers through ending. Times are UTC milliseconds.",
       responses: { "200": json(closed({ kept_computers: { type: "array", items: closedWith({ ...KEPT_FIELDS, run_id: ref("schemas/Id") }, KEPT_END) } }), "Kept computers."), ...errors(401, 403, 429, 500) },
       "x-agentrun-serve": "keep/1",
+    },
+  },
+  "/projects": {
+    get: {
+      operationId: "listProjects", tags: ["projects"], summary: "List named local projects",
+      description: "Lists all persistent local projects in this workspace, newest first.",
+      responses: { "200": json(ref("schemas/ProjectList"), "The projects."), ...errors(401, 429, 500, 501, 503) },
+      "x-agentrun-serve": "projects/1",
+    },
+    post: {
+      operationId: "createProject", tags: ["projects"], summary: "Create a named local project",
+      description: "Creates a persistent local project under `<data>/projects/<slug>/` and stores its metadata.",
+      parameters: [ref("parameters/IdempotencyKey")],
+      requestBody: { required: true, content: { "application/json": { schema: ref("schemas/ProjectCreate") } } },
+      responses: { "201": json(ref("schemas/Project"), "The created project."), ...errors(400, 401, 409, 415, 422, 429, 500, 501) },
+      "x-agentrun-serve": "projects/1",
+    },
+  },
+  "/projects/{project_id}": {
+    get: {
+      operationId: "getProject", tags: ["projects"], summary: "Read one named project",
+      description: "Returns metadata for one named project by its slug.",
+      parameters: [PROJECT_ID_PARAM],
+      responses: { "200": json(ref("schemas/Project"), "The project."), ...errors(401, 404, 429, 500, 501, 503) },
+      "x-agentrun-serve": "projects/1",
+    },
+  },
+  "/projects/{project_id}/files": {
+    get: {
+      operationId: "listProjectFiles", tags: ["projects"], summary: "List files in a project folder",
+      description: "Lists regular files under the project's folder without following symbolic links or exposing hidden dotfiles.",
+      parameters: [PROJECT_ID_PARAM],
+      responses: { "200": json(ref("schemas/ProjectFileList"), "The project files."), ...errors(401, 403, 404, 429, 500, 501, 503) },
+      "x-agentrun-serve": "projects/1",
+    },
+  },
+  "/projects/{project_id}/files/{path}": {
+    get: {
+      operationId: "readProjectFile", tags: ["projects"], summary: "Read one file in a project folder",
+      description: "Reads one file from the project folder. Supports `?download=1` for attachment disposition and `?cut=server|run` for redacted text reads.",
+      parameters: [
+        PROJECT_ID_PARAM,
+        PROJECT_PATH_PARAM,
+        { name: "download", in: "query", required: false, description: "`1` forces a download.", schema: { type: "integer", enum: [0, 1], default: 0 } },
+        { name: "cut", in: "query", required: false, description: "`server` or `run` returns text redacted of server secrets.", schema: { enum: ["server", "run"] } },
+      ],
+      responses: {
+        "200": { description: "The file contents.", headers: { "Content-Disposition": ref("headers/ContentDisposition"), "X-Content-Type-Options": ref("headers/NoSniff") }, content: RAW },
+        ...errors(400, 401, 403, 404, 413, 415, 429, 500, 501, 503),
+      },
+      "x-agentrun-serve": "projects/1",
+    },
+  },
+  "/missions": {
+    get: {
+      operationId: "listMissions", tags: ["missions"], summary: "List missions",
+      description: "Lists missions started in this workspace, newest first, optionally filtered by `project_id`.",
+      parameters: [{ name: "project_id", in: "query", required: false, description: "Filter missions to one project slug.", schema: PROJECT_SLUG_SCHEMA }],
+      responses: { "200": json(ref("schemas/MissionList"), "The missions."), ...errors(400, 401, 422, 429, 500, 501, 503) },
+      "x-agentrun-serve": "missions/1",
+    },
+    post: {
+      operationId: "createMission", tags: ["missions"], summary: "Start a mission",
+      description: "Ensures the built-in `specialist` and `team-lead` agents exist and starts a native team-lead run for the mission goal.",
+      parameters: [ref("parameters/IdempotencyKey")],
+      requestBody: { required: true, content: { "application/json": { schema: ref("schemas/MissionCreate") } } },
+      responses: { "202": json(ref("schemas/MissionDetail"), "The started mission."), ...errors(400, 401, 404, 409, 415, 422, 429, 500, 501, 503) },
+      "x-agentrun-serve": "missions/1",
+    },
+  },
+  "/missions/{mission_id}": {
+    get: {
+      operationId: "getMission", tags: ["missions"], summary: "Get one mission",
+      description: "Returns a mission with its live lead run, team metadata, workers, and optional project.",
+      parameters: [MISSION_ID_PARAM],
+      responses: { "200": json(ref("schemas/MissionDetail"), "The mission."), ...errors(401, 404, 429, 500, 503) },
+      "x-agentrun-serve": "missions/1",
+    },
+  },
+  "/missions/{mission_id}/stop": {
+    post: {
+      operationId: "stopMission", tags: ["missions"], summary: "Stop a mission",
+      description: "Stops the mission's lead run, puts its wakes to rest, and stops all open specialist workers.",
+      parameters: [
+        MISSION_ID_PARAM,
+        ref("parameters/IdempotencyKey"),
+        { name: "last_message_id", in: "query", required: false, description: "The id of the newest message you know the mission lead holds, or `none` when it has taken no message since its start. Returns `412 precondition_failed` if a newer message arrived.", schema: { type: "string", minLength: 1 } },
+      ],
+      responses: { "202": json(ref("schemas/MissionStopResult"), "Stop requested for the mission and its team."), ...errors(400, 401, 404, 409, 412, 422, 429, 500) },
+      "x-agentrun-serve": "missions/1",
     },
   },
   "/runs/{run_id}/kept-computer/until": {
@@ -6432,6 +6653,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "The GitHub repository (`owner/name`) this run reaches: the one its GitHub App token is made for, so its github MCP calls are scoped to it. It must be one the agent is bound to (a repository its GitHub triggers' `accept` names on `/repository/full_name`); another is 422 at `repo` in words naming the repositories it is bound to. Absent: the agent's repository when it is bound to exactly one and the first message names none; otherwise the repository a `https://github.com/<owner>/<repo>` URL in the first message names. A run a trigger starts takes its repository from its event, and `repo` there is 422.",
       "x-agentrun-serve": "runrepo/1",
     },
+    project_id: {
+      ...PROJECT_SLUG_SCHEMA,
+      description: "Optional local project slug whose shared folder is seeded into `project/` for this run and any team workers it starts, and synced back when turns finish.",
+      "x-agentrun-serve": "projects/1",
+    },
     archil_disk: {
       type: "object", additionalProperties: false, required: ["disk_id"],
       properties: { disk_id: { type: "string", pattern: "^dsk-[0-9a-f]{16}$", description: "The disk id Archil returned when the disk was made (`dsk-` and 16 hex digits): Archil's API addresses disks by id, not by owner/name. In this server's Archil region (the account key's)." } },
@@ -6586,6 +6812,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     wake_missed: RUN_WAKE_MISSED,
     wake_held: RUN_WAKE_HELD,
     team: RUN_TEAM,
+    project_id: { ...PROJECT_SLUG_SCHEMA, description: "The named project slug attached to this run, when started in a project.", "x-agentrun-serve": "projects/1" },
+    mission: MISSION_META_SCHEMA,
     waiting: {
       type: "object",
       required: ["for", "ahead", "message"],
@@ -6753,6 +6981,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     wake_missed: RUN_WAKE_MISSED,
     wake_held: RUN_WAKE_HELD,
     team: RUN_TEAM,
+    project_id: { ...PROJECT_SLUG_SCHEMA, description: "The named project slug attached to this run, when started in a project.", "x-agentrun-serve": "projects/1" },
+    mission: MISSION_META_SCHEMA,
     computer: RUN_COMPUTER,
     sdk: SDK_RUN,
     cli_learning: CLI_LEARNING_RUN,
@@ -7840,6 +8070,16 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push("Run.host_scope", "Run.kept_computer");
   const agentCreate = schemas.AgentCreate as Json & { properties: Record<string, Json> };
   const { revision: _pinned, trigger_firing: _firing, mcp_grants: _paneGrants, ...runFields } = runCreate.properties;
+  schemas.Project = structuredClone(PROJECT_SCHEMA);
+  schemas.ProjectCreate = structuredClone(PROJECT_CREATE_SCHEMA);
+  schemas.ProjectList = structuredClone(PROJECT_LIST_SCHEMA);
+  schemas.ProjectFileList = structuredClone(PROJECT_FILE_LIST_SCHEMA);
+  schemas.MissionMeta = structuredClone(MISSION_META_SCHEMA);
+  schemas.MissionCreate = structuredClone(MISSION_CREATE_SCHEMA);
+  schemas.MissionSummary = structuredClone(MISSION_SUMMARY_SCHEMA);
+  schemas.MissionDetail = structuredClone(MISSION_DETAIL_SCHEMA);
+  schemas.MissionList = structuredClone(MISSION_LIST_SCHEMA);
+  schemas.MissionStopResult = structuredClone(MISSION_STOP_SCHEMA);
   schemas.ExternalRef = { ...EXTERNAL_REF, "x-agentrun-serve": "inlineagent/1" };
   schemas.RunCreateMedia = {
     type: "object", additionalProperties: false, required: [...MEDIA_REQUIRED],

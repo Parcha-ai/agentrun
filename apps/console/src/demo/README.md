@@ -4,7 +4,7 @@ Settings → Demo turns the console into a tour over sample data. This folder is
 switch is on.
 
 - `mode.ts`: the switch, kept in this browser (`localStorage`).
-- `tale.ts`: the story. Larkspur, an invented marketplace: nine agents (two of them connected Claude Code and Codex setups), a month of runs, and the runs the tour stops at.
+- `tale.ts`: the story. Larkspur, an invented marketplace: nine agents (two of them connected Claude Code and Codex setups), a month of runs, the runs the tour stops at, and the sample mission.
 - `script.ts`: turns a run's story (beats: thought, said, called, asked) into timeline rows, a trace and a cost, up to any
   moment, so a run plays live and waits at a question or an approval.
 - `world.ts`: the story as the server's reads would say it now: runs, stats, triggers and learning, all counted from the

@@ -96,17 +96,32 @@ export function TeamWall({ v2, lead, team, caps, agentName, open, onOpen, onChan
           </section>
         )}
         <div className="min-h-0 flex-1 px-5 py-4 md:px-8">
-          <ul ref={wall} aria-label={workersWords(order.length)} data-size={size}
-            onFocus={(e) => { const id = field(e); if (id) setWriting(id); }}
-            onBlur={(e) => { if (!(e.relatedTarget as HTMLElement | null)?.closest?.(`[data-worker]`)) setWriting(null); }}
-            className={cn("grid gap-3", size === "large" && "min-h-full auto-rows-[minmax(min-content,1fr)]", size === "large" && !opened && shown.length === 3 && asks && "md:grid-rows-[auto_minmax(min-content,1fr)]", columns(size, order.length, !!opened, asks))}>
-            {shown.map((id, i) => {
-              const run = byId.get(id);
-              if (!run) { const start = startOf.get(id)!; return <StartTile key={id} start={start} size={size} agent={agentName(start.agent_id)} />; }
-              return <Tile key={id} v2={v2} run={run} task={taskOf(run, tasks)} size={size} agent={agentName(run.agent_id)} open={run.run_id === open} now={now} mayAnswer={mayAnswer}
-                wide={teamState(run) === "needs_you" && !(size === "large" && (shown.length !== 3 || i > 0 || !!opened))} onOpen={() => onOpen(run.run_id)} onAnswered={reload} />;
-            })}
-          </ul>
+          {order.length === 0 ? (
+            <div className="flex flex-col gap-2 border bg-card p-6 text-body text-muted-foreground" data-empty-team>
+              <p className="font-semibold text-foreground">
+                {teamState(lead) === "working" || teamState(lead) === "starting"
+                  ? "Team lead is planning and spinning up specialist agents"
+                  : "No specialist agents have started yet"}
+              </p>
+              <p className="max-w-prose">
+                {teamState(lead) === "working" || teamState(lead) === "starting"
+                  ? "AgentRun spins up a team with a lead agent and specialist agents. Specialist tiles appear here as they start, and you can steer the mission with the team lead below until the goal is done."
+                  : "Write to the team lead below to steer the mission or dispatch specialist agents."}
+              </p>
+            </div>
+          ) : (
+            <ul ref={wall} aria-label={workersWords(order.length)} data-size={size}
+              onFocus={(e) => { const id = field(e); if (id) setWriting(id); }}
+              onBlur={(e) => { if (!(e.relatedTarget as HTMLElement | null)?.closest?.(`[data-worker]`)) setWriting(null); }}
+              className={cn("grid gap-3", size === "large" && "min-h-full auto-rows-[minmax(min-content,1fr)]", size === "large" && !opened && shown.length === 3 && asks && "md:grid-rows-[auto_minmax(min-content,1fr)]", columns(size, order.length, !!opened, asks))}>
+              {shown.map((id, i) => {
+                const run = byId.get(id);
+                if (!run) { const start = startOf.get(id)!; return <StartTile key={id} start={start} size={size} agent={agentName(start.agent_id)} />; }
+                return <Tile key={id} v2={v2} run={run} task={taskOf(run, tasks)} size={size} agent={agentName(run.agent_id)} open={run.run_id === open} now={now} mayAnswer={mayAnswer}
+                  wide={teamState(run) === "needs_you" && !(size === "large" && (shown.length !== 3 || i > 0 || !!opened))} onOpen={() => onOpen(run.run_id)} onAnswered={reload} />;
+              })}
+            </ul>
+          )}
         </div>
       </div>
       {opened && <FactorySession team v2={v2} runId={opened.run_id} caps={caps} agentName={agentName} label={workerName(opened)} onClose={close} onChanged={reload} />}

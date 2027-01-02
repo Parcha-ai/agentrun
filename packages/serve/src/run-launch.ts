@@ -38,6 +38,7 @@ import type { ExistingMachine } from "./workspace/existing-for-claim.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
 import { egressUnread, type RunEgress, runEgressOf } from "./run-egress.js";
+import { PROJECT_SLUG } from "./projects.js";
 
 /** What a run is launched with: everything its runner needs to build the run's spec at its claim, nothing derived later.
  *  The server writes it once at start; the runner reads it at each claim (its claim rebuilds the run from the store, this
@@ -73,6 +74,36 @@ export type FilesFromRun = { readonly run: string; readonly epoch: number; reado
 const filesFromRunOf = (value: unknown): FilesFromRun | undefined => {
   const { run, epoch, missing } = (typeof value === "object" && value !== null ? value : {}) as { run?: unknown; epoch?: unknown; missing?: unknown };
   return typeof run === "string" && run !== "" && Number.isSafeInteger(epoch) ? { run, epoch: epoch as number, ...(missing === true ? { missing } : {}) } : undefined;
+};
+
+export interface ProjectLaunch {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string | null;
+}
+
+export interface MissionLaunch {
+  readonly title: string;
+  readonly goal: string;
+  readonly project_id: string | null;
+  readonly lead_agent_id: string;
+  readonly created_at: string;
+}
+
+const readProjectLaunch = (value: unknown): ProjectLaunch | undefined => {
+  if (!isObject(value)) return undefined;
+  const { id, name, description } = value;
+  if (typeof id !== "string" || !PROJECT_SLUG.test(id) || typeof name !== "string" || !name.trim()) return undefined;
+  if (description !== null && description !== undefined && typeof description !== "string") return undefined;
+  return { id, name, description: description ?? null };
+};
+
+const readMissionLaunch = (value: unknown): MissionLaunch | undefined => {
+  if (!isObject(value)) return undefined;
+  const { title, goal, project_id, lead_agent_id, created_at } = value;
+  if (typeof title !== "string" || typeof goal !== "string" || typeof lead_agent_id !== "string" || typeof created_at !== "string") return undefined;
+  if (project_id !== null && (typeof project_id !== "string" || !PROJECT_SLUG.test(project_id))) return undefined;
+  return { title, goal, project_id, lead_agent_id, created_at };
 };
 
 export interface RunLaunch {
@@ -287,6 +318,10 @@ export interface RunLaunch {
   readonly paneMcpPin?: McpPin;
   /** The region the pane's computer check used when the launch disk does not record it. */
   readonly paneDiskRegion?: string;
+  /** The named local project shared with this run and any team workers it starts. */
+  readonly project?: ProjectLaunch;
+  /** Mission metadata for a native team-lead run started through /v2/missions. */
+  readonly mission?: MissionLaunch;
 }
 
 /** A held run's model refusal, as its create would have answered it (409 agent_not_runnable): its message, its fields and
@@ -489,6 +524,8 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.pane && launch.paneName ? { pane_name: launch.paneName } : {}),
     ...(launch.pane && launch.paneMcpPin ? { pane_mcp_pin: launch.paneMcpPin } : {}),
     ...(launch.pane && launch.paneDiskRegion ? { pane_disk_region: launch.paneDiskRegion } : {}),
+    ...(launch.project ? { project: { id: launch.project.id, name: launch.project.name, description: launch.project.description } } : {}),
+    ...(launch.mission ? { mission: { title: launch.mission.title, goal: launch.mission.goal, project_id: launch.mission.project_id, lead_agent_id: launch.mission.lead_agent_id, created_at: launch.mission.created_at } } : {}),
   };
 }
 
@@ -660,6 +697,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(pane && typeof stored.pane_name === "string" && stored.pane_name ? { paneName: stored.pane_name } : {}),
     ...(paneMcpPin ? { paneMcpPin } : {}),
     ...(pane && typeof stored.pane_disk_region === "string" && stored.pane_disk_region ? { paneDiskRegion: stored.pane_disk_region } : {}),
+    ...(readProjectLaunch(stored.project) ? { project: readProjectLaunch(stored.project)! } : {}),
+    ...(readMissionLaunch(stored.mission) ? { mission: readMissionLaunch(stored.mission)! } : {}),
   };
 }
 
