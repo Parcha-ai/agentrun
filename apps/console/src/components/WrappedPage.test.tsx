@@ -85,15 +85,45 @@ describe("WrappedPage", () => {
     expect(text).toContain("Cursor doesn't record tokens");
     expect(text).not.toMatch(/(^|[^\d.])0 tokens/);
     expect(text).not.toContain("0 in · 0 out");
-    expect(text).toContain("1 sessions · 2 prompts · 3 model requests · no known price");
+    expect(text).toContain("1 session · 2 prompts · 3 model requests · no known price");
     expect(text).not.toContain("$0.0");
-    expect(text).toContain("Busiest day: 2025-07-10, 3 requests across 1 days at work.");
+    expect(text).toContain("Busiest day: 2025-07-10, 3 requests across 1 day at work.");
     const row = (list: string) => document.querySelector(`[aria-label="${list}"] > li`)?.textContent ?? "";
     expect(row("Harnesses")).toContain("Cursor");
-    expect(row("Harnesses")).toContain("tokens not recorded · 1 sessions");
+    expect(row("Harnesses")).toContain("tokens not recorded · 1 session");
     expect(row("Models")).toContain("tokens not recorded · no known price");
     expect(text).toContain("Time at work not recorded: these sessions keep no time for each request.");
     expect(text).not.toContain("0.0 h at work");
+  });
+
+  it("reads a count of one in the singular, and zero and larger counts in the plural", async () => {
+    const one: Wrapped = {
+      ...CURSOR_YEAR,
+      sessions: 1, turns: 1, requests: 1, tokens_unknown_requests: 1, time_unknown_requests: 1, unpriced_requests: 1,
+      days: [{ day: "2025-07-10", requests: 1, tokens: 0 }],
+      harnesses: [{ harness: "cursor", sessions: 1, requests: 1, tokens: 0, tokens_unknown_requests: 1, sources: ["cursor"] }],
+      models: [{ model: "unknown", requests: 1, tokens: 0, cost_usd: 0, unpriced_requests: 1, tokens_unknown_requests: 1 }],
+      sources: [{ source: "cursor", sessions: 1, requests: 1 }],
+      imported: [{ source: "cursor", runs: 1 }],
+    };
+    await mount(async () => one, vi.fn(), 2025);
+    const text = document.body.textContent ?? "";
+    expect(text).toContain("1 session · 1 prompt · 1 model request · no known price");
+    expect(text).toContain("Busiest day: 2025-07-10, 1 request across 1 day at work.");
+    const harnessRow = document.querySelector('[aria-label="Harnesses"] > li')?.textContent ?? "";
+    expect(harnessRow).toContain("tokens not recorded · 1 session");
+    expect(harnessRow).toContain("cursor: 1 run");
+    expect(text).toContain("cursor: 1 session read");
+    for (const bad of ["1 sessions", "1 prompts", "1 requests", "1 days", "1 runs"]) expect(text).not.toContain(bad);
+
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    await mount(async () => ({ ...YEAR, turns: 0, unpriced_requests: 1, tokens_unknown_requests: 1, time_unknown_requests: 1, sources: [{ source: "codex", sessions: 0, requests: 0 }] }), vi.fn(), 2025);
+    const mixed = document.body.textContent ?? "";
+    expect(mixed).toContain("12 sessions · 0 prompts · 300 model requests · $42.50 + 1 request with no known price");
+    expect(mixed).toContain("+ 1 request with no recorded tokens");
+    expect(mixed).toContain("2.0 h at work, + 1 request with no recorded time, in this machine's time zone.");
+    expect(mixed).toContain("codex: 0 sessions read");
   });
 
   it("says a year with some requests of unknown time beside the time at work it knows", async () => {
