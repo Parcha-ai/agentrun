@@ -303,6 +303,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
           view: <TeamWall v2={v2} lead={costed} team={team} caps={caps} agentName={agentName} open={worker} onOpen={setWorker} onChanged={() => { void completeReadback("restart-after-read"); }} />,
         } : undefined}
         costText={run.kind === "workflow" && !final && graph.data ? graphCostText(graph.data, run.status) : undefined}
+        canStartAgent={harness.state === "read" && harness.canStartAgent}
         outputSchema={harness.state === "read" ? harness.outputSchema : undefined}
         rows={rows} files={files} readFile={(f) => v2.readFile(runId, f.path)} fileUrl={(path) => v2.fileUrl(runId, path)} readTrace={() => v2.runTrace(runId)} readUsage={() => v2.runUsage(runId)} readPaneFolder={() => paneFolderOf(v2, run.agent_id)} freeRequests={caps?.limits?.free_model_requests} readLearningDiff={() => v2.runLearningDiff(runId)} readLearning={() => v2.runLearning(runId)} readLearningResult={() => v2.runLearningResult(runId)} readComputer={() => v2.runComputer(runId)} onTakeOver={() => computerMove(() => v2.takeOverComputer(runId))} onHandBack={(outcome) => computerMove(() => v2.handBackComputer(runId, outcome))} readComputers={() => v2.computers()} onMessage={message} onApprove={approve} onGrade={grade}
         actions={{ onStop: () => void act("stop"), onCancel: () => void act("cancel"), onArchive: () => void archive(), onRaiseCap: raiseCap, onRemoveWake: (id) => void removeWake(id), busy }} />
