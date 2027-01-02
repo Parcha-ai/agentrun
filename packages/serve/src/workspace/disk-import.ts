@@ -107,7 +107,7 @@ type Import = {
   runReason(): Promise<RunReason | undefined>;
 };
 
-type Plan = [path: string, wanted: string, existing: string | null][];
+type Plan = ([path: string, wanted: string, existing: string | null] | [path: string, wanted: null, failure: string])[];
 type Permit = [wanted: string, existing: string | null, temporary: string];
 type Held = Record<string, string | [string, string]>;
 type Journal = { held: Held; afterSwitch?: Held; pending?: Record<string, Permit>; cleanup?: string[] };
@@ -162,7 +162,25 @@ async function withinDeadline<T>(deadline: number, operation: () => Promise<T>):
   }
 }
 
-async function execute(job: Import, deadline: number, step: object, only?: "source" | "target") {
+const COMMAND_LIMIT = 80_000;
+
+// Freeze the payload we measure, including its marker and deadline. A separate
+// record mount is longest when present, even if the tree turns out to be absent.
+function prepare(job: Import, deadline: number, step: object, only?: "source" | "target") {
+  const input = {
+    sync: syncMetaOf(job.part), syncMax: SYNC_META_MAX, marker: randomUUID(), part: job.part,
+    cursor: job.cursor, dry: job.dry, sourceOnly: only === "source", budget: deadline - Date.now(), until: deadline - 3000, ...step,
+  };
+  return {
+    fits: (reserve = 0) => Buffer.byteLength(importCommand(input, {
+      source: only !== "target" && job.page?.switched.has(job.fromDisk) ? true : undefined,
+      target: job.page?.switched.has(job.disk.id) ? true : undefined,
+    })) + reserve < COMMAND_LIMIT,
+    run: () => execute(job, deadline, input, only),
+  };
+}
+
+async function execute(job: Import, deadline: number, step: { marker: string }, only?: "source" | "target") {
   const source = { disk: job.fromDisk, subdirectory: agentFolderKey(job.fromAgent), readOnly: true } as const;
   const target = { disk: job.disk.id, subdirectory: agentFolderKey(job.agentId), readOnly: false, queueMs: 10000 } as const;
   const fromServer = only !== "target" && job.page?.switched.has(source.disk);
@@ -196,14 +214,9 @@ async function execute(job: Import, deadline: number, step: object, only?: "sour
   }
   const from = fromServer && await records(await withinDeadline(deadline, () => job.page.openSource(source.disk)), source.subdirectory, false);
   const to = toServer && await records(job.disk, target.subdirectory, writing);
-  const marker = randomUUID();
-  const budget = deadline - Date.now();
-  const command = importCommand({
-    sync: syncMetaOf(job.part), syncMax: SYNC_META_MAX,
-    marker, part: job.part, cursor: job.cursor, dry: job.dry, sourceOnly: only === "source", budget, until: deadline - 3000, ...step,
-  }, { source: fromServer ? !!from : undefined, target: toServer ? !!to : undefined });
+  const command = importCommand(step, { source: fromServer ? !!from : undefined, target: toServer ? !!to : undefined });
   if (!job.disk.importExec) throw unsupported();
-  if (Buffer.byteLength(command) >= 80_000) throw unknown();
+  if (Buffer.byteLength(command) >= COMMAND_LIMIT) throw unknown();
   let result;
   try {
     result = await withinDeadline(deadline, async () => {
@@ -235,7 +248,7 @@ async function execute(job: Import, deadline: number, step: object, only?: "sour
   } catch {
     throw unknown();
   }
-  if (reply?.marker !== marker) throw unknown();
+  if (reply?.marker !== step.marker) throw unknown();
   return reply;
 }
 
@@ -252,9 +265,12 @@ type Inventory = {
   plan: Plan;
   last: string | null;
   more: boolean;
-  failed: Record<string, string>;
   omitted: Record<string, number>;
 };
+
+function checkReport(report: Report) {
+  if (!Array.isArray(report.written) || !Array.isArray(report.unverified) || typeof report.done !== "boolean") throw unknown();
+}
 
 function missingFallback() {
   const page = empty();
@@ -272,14 +288,37 @@ function eitherSide(known: string | [string, string] | undefined, wanted: string
 
 const stagedAt = (path: string, temporary: string) => path.slice(0, path.lastIndexOf("/") + 1) + temporary;
 
-/** The staging files an interrupted page may have left. The journal alone names them, so they go before it does. */
-async function removeStaged(job: Import, deadline: number, previous: Journal) {
-  const cleanup = new Set(previous.cleanup);
-  for (const [path, [, , temporary]] of Object.entries(previous.pending ?? {})) cleanup.add(stagedAt(path, temporary));
-  if (!cleanup.size) return;
+// Keep a nonempty prefix if the complete command is too large. Measure
+// each candidate with its own last path and continuation flag.
+function fitPrefix<T extends { command: ReturnType<typeof prepare> }>(length: number, build: (n: number) => T): T {
+  const whole = build(length);
+  if (whole.command.fits()) return whole;
+  let low = 1, high = length - 1;
+  let best: T | undefined;
+  while (low <= high) {
+    const n = Math.floor((low + high) / 2);
+    const candidate = build(n);
+    if (candidate.command.fits()) {
+      best = candidate;
+      low = n + 1;
+    } else high = n - 1;
+  }
+  if (!best) throw unknown();
+  return best;
+}
+
+/** Keep every staging name on record until all batches have succeeded. */
+async function removeStaged(job: Import, deadline: number, cleanup: string[]) {
+  const target = { ...job, part: "home", cursor: "" };
   try {
-    const reply = await execute({ ...job, part: "home", cursor: "" }, deadline, { clean: true, cleanup: [...cleanup] }, "target");
-    if (reply.cleaned !== true) throw unknown();
+    for (let i = 0; i < cleanup.length;) {
+      const batch = fitPrefix(cleanup.length - i, n => ({
+        n, command: prepare(target, deadline, { clean: true, cleanup: cleanup.slice(i, i + n) }, "target"),
+      }));
+      const reply = await batch.command.run();
+      if (reply.cleaned !== true) throw unknown();
+      i += batch.n;
+    }
   } catch (error) {
     // No destination folder holds no staging file.
     if (!(error instanceof MissingMount)) throw error;
@@ -294,9 +333,11 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   const { settings, disk, fromDisk, fromAgent, agentId, workspace, move } = job;
   const key = "archil.import-move." + hash(JSON.stringify([workspace, disk.id, agentId, fromDisk, fromAgent, move]));
   const previous = await settings.get(key) as Journal | undefined;
+  const cleanup = new Set(previous?.cleanup);
+  for (const [path, [, , temp]] of Object.entries(previous?.pending ?? {})) cleanup.add(stagedAt(path, temp));
   if (job.close) {
     if (previous) await job.checkTarget?.();
-    if (previous) await removeStaged(job, deadline, previous);
+    if (previous) await removeStaged(job, deadline, [...cleanup]);
     if (previous && !(await settings.removeIf(key, previous))) throw busy();
     return { ...empty(), closed: true };
   }
@@ -313,59 +354,101 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   const afterSwitch = { ...previous?.afterSwitch };
   const switchedIdentity = (wanted: string) => wanted.replace(/^file:[0-7]+:/, "file:600:");
   const isRecord = (path: string) => !path.includes("/") || /^runs\/[^/]+\/sync\.json$/.test(path);
-  const cleanup = new Set(previous?.cleanup);
-  for (const [path, [wanted, , temp]] of Object.entries(previous?.pending ?? {})) {
+  for (const [path, [wanted]] of Object.entries(previous?.pending ?? {})) {
     const pathHash = shortHash(path);
     held[pathHash] = eitherSide(held[pathHash], wanted);
     if (isRecord(path) && previous?.afterSwitch) {
       afterSwitch[pathHash] = eitherSide(afterSwitch[pathHash], switchedIdentity(wanted));
     }
-    cleanup.add(stagedAt(path, temp));
   }
 
   if (switched) Object.assign(held, afterSwitch);
 
   // Try both mounts first. A source-only plan confirms that the missing folder is the target.
-  const read = { inferred, skipSummary, cleanup: [...cleanup], runs: job.cursor ? [] : job.runs.map((id) => hash(id).slice(0, 24)) };
+  const runs = job.cursor ? [] : job.runs.map((id) => hash(id).slice(0, 24));
+  const read = { inferred, skipSummary, cleanup: [...cleanup], runs, hidden: undefined as string | undefined };
+  // Leave room for a long first path, both identities and its staging name.
+  // A preview only needs membership tests and never removes a file.
+  if (cleanup.size && !prepare(job, deadline, read).fits(8192)) {
+    if (job.dry) {
+      // Only tree children can count as extra. Pack their path hashes
+      // together so a dry page can ignore even several interrupted pages.
+      read.hidden = read.cleanup.filter(path => path.startsWith(job.part + "/")).map(shortHash).join("");
+      read.cleanup = [];
+    } else {
+      await job.checkTarget?.();
+      await removeStaged(job, deadline, read.cleanup);
+      read.cleanup = [];
+    }
+  }
   let missing = false;
-  let inventory: Inventory;
+  let inventory: Inventory | Report;
   try {
-    inventory = await execute(job, deadline, read);
+    inventory = await prepare(job, deadline, read).run();
   } catch (error) {
     if (!(error instanceof MissingMount)) throw error;
     missing = true;
     try {
-      inventory = await execute(job, deadline, read, "source");
+      inventory = await prepare(job, deadline, read, "source").run();
     } catch (sourceError) {
-      if (sourceError instanceof MissingMount) return inferred ? missingFallback() : { ...empty(), source_absent: true };
+      if (sourceError instanceof MissingMount) {
+        const changed = await job.runReason();
+        if (changed) return empty(changed);
+        return inferred ? missingFallback() : { ...empty(), source_absent: true };
+      }
       throw sourceError;
     }
   }
+  const changed = await job.runReason();
+  if (changed) return empty(changed);
   if (inferred && "missing" in inventory && inventory.missing) return missingFallback();
-  const { plan, last, more, failed, omitted } = inventory;
-  if (!Array.isArray(plan)) throw unknown();
-  const allow: Record<string, Permit> = {};
   const sync = syncMetaOf(job.part);
+  if (job.dry && "done" in inventory) {
+    checkReport(inventory);
+    return pageReport(inventory, {}, sync);
+  }
+  if (!("plan" in inventory) || !Array.isArray(inventory.plan)) throw unknown();
+  const { plan, last, more, omitted } = inventory;
+  const permits = new Map<string, Permit>();
+  const observed = new Map<string, string>();
   for (const [path, wanted, old] of plan) {
-    const prior = previous?.pending?.[path];
-    const pathHash = shortHash(path);
+    if (wanted === null) continue;
     if (old !== null) {
-      const known = held[pathHash];
-      const observed = shortHash(old);
-      if (Array.isArray(known) ? !known.includes(observed) : known !== observed) continue;
-      held[pathHash] = observed;
-      if (!switched && path === sync) afterSwitch[pathHash] = shortHash(switchedIdentity(old));
+      const known = held[shortHash(path)];
+      const id = shortHash(old);
+      if (Array.isArray(known) ? !known.includes(id) : known !== id) continue;
+      observed.set(path, id);
     }
-    if (wanted === old) continue;
-    allow[path] = [wanted, old, prior?.[2] ?? ".import-" + randomUUID()];
+    if (wanted !== old) permits.set(path, [wanted, old, ".import-" + randomUUID()]);
+  }
+
+  const { command, allow, n } = fitPrefix(plan.length, n => {
+    const allow: Record<string, Permit> = {};
+    const failed: Record<string, string> = {};
+    for (let i = 0; i < n; i++) {
+      const [path, wanted, old] = plan[i];
+      const permit = permits.get(path);
+      if (wanted === null) failed[path] = old;
+      else if (permit) allow[path] = permit;
+    }
+    const cut = n < plan.length;
+    const step = { allow, cleanup: read.cleanup, hidden: read.hidden, last: cut ? plan[n - 1][0] : last, more: cut || more, failed };
+    return { command: prepare(job, deadline, step, missing && job.dry ? "source" : undefined), allow, n };
+  });
+  // Narrow interrupted renames only within the prefix we will recheck.
+  for (let i = 0; i < n; i++) {
+    const [path, , old] = plan[i];
+    const id = observed.get(path);
+    if (id === undefined || old === null) continue;
+    const pathHash = shortHash(path);
+    held[pathHash] = id;
+    if (!switched && path === sync) afterSwitch[pathHash] = shortHash(switchedIdentity(old));
   }
 
   // A run's part is on record before its first file, and the run is asked about after (run-copies.ts).
   const run = /^runs\/([^/]+)\/work$/.exec(job.part)?.[1];
-  const changed = await job.runReason();
-  if (changed) return empty(changed);
   const trackSwitch = !switched && (allow[sync] !== undefined || Object.keys(afterSwitch).length > 0);
-  const pending = { held, pending: allow, cleanup: [...cleanup], ...(trackSwitch ? { afterSwitch } : {}) };
+  const pending = { held, pending: allow, cleanup: read.cleanup, ...(trackSwitch ? { afterSwitch } : {}) };
   let copying;
   if (!job.dry) {
     // An interrupted page still needs its staging names for cleanup.
@@ -392,10 +475,9 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   }
 
   // Recheck both identities under the write hold and verify each installed file.
-  const step = { allow, cleanup: pending.cleanup, last, more, failed };
-  const report = await execute(job, deadline, step, missing && job.dry ? "source" : undefined) as Report;
+  const report = await command.run() as Report;
   await copying?.over();
-  if (!Array.isArray(report.written) || !Array.isArray(report.unverified) || typeof report.done !== "boolean") throw unknown();
+  checkReport(report);
   if (!job.dry) {
     const saved = { ...held };
     for (const path of report.written) saved[shortHash(path)] = shortHash(allow[path]![0]);
@@ -409,6 +491,10 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
     }
     if (!await settings.replaceIf(key, pending, { held: saved, ...(trackSwitch ? { afterSwitch: confirmed } : {}) })) throw busy();
   }
+  return pageReport(report, omitted, sync);
+}
+
+function pageReport(report: Report, omitted: Record<string, number>, sync: string) {
   const { counts, programs, same, different, extra, overlap, refused, written, done, next } = report;
   const left_out = { ...omitted };
   for (const [name, count] of Object.entries(report.left_out)) left_out[name] = (Object.hasOwn(left_out, name) ? left_out[name] : 0) + count;
@@ -474,7 +560,7 @@ export async function copyAgentSources(job: Common, { groups, omitted, noted }: 
     sources.push(report);
     let found;
     try {
-      found = await execute(source, deadline, { probe: true }, "source");
+      found = await prepare(source, deadline, { probe: true }, "source").run();
     } catch (error) {
       if (!(error instanceof MissingMount)) throw error;
       report.source_absent = true;
