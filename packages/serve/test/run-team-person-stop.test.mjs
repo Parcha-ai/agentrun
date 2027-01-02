@@ -11,6 +11,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { WebSocket } from "ws";
 import { teamCall } from "../dist/runner/team-rows.js";
+import { openStore } from "../dist/store/index.js";
 import { personStopOf } from "../dist/team-person-stop.js";
 import { teamWakeId } from "../dist/team-workers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
@@ -18,7 +19,7 @@ import { runFolder } from "../dist/workspace/index.js";
 import { codexServe, dial } from "./codex-attach-support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
-import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { armed, fakeClock, until } from "./trigger-support.mjs";
 
@@ -70,10 +71,10 @@ async function teamed(t, { agents: own = {}, options: more = {} } = {}) {
     api, lead, tick, dir, clock, options,
     server: () => server,
     store: () => server.store,
-    /** The tool, called for run `run` as its runner calls it. */
-    call: async (args, run = lead) => {
-      const row = await server.store.runs.get(run);
-      const answer = await teamCall({ store: server.store, env: process.env, data, sealKey }, { runId: run, agentId: row.agentId, labels: row.labels, money: { rate: 1 } }, args, randomBytes(8).toString("hex"), Math.max(clock.now(), Date.now()));
+    /** The tool, called for run `run` as its runner calls it, over `store`. */
+    call: async (args, run = lead, store = server.store) => {
+      const row = await store.runs.get(run);
+      const answer = await teamCall({ store, env: process.env, data, sealKey }, { runId: run, agentId: row.agentId, labels: row.labels, money: { rate: 1 } }, args, randomBytes(8).toString("hex"), Math.max(clock.now(), Date.now()));
       const text = answer.output.map((part) => part.text).join("");
       return answer.isError ? text : JSON.parse(text);
     },
@@ -121,8 +122,12 @@ async function teamed(t, { agents: own = {}, options: more = {} } = {}) {
       await server.stop();
       server = await serve(t, options);
     },
-    /** A second server over the same store, with no runner of its own. */
-    second: () => serve(t, { ...options, runner: false }),
+    /** The store over a connection of its own, as a runner in a process of its own has it. */
+    apart: async () => {
+      const store = await openStore({ dataDir: data, role: "runner" });
+      t.after(() => store.close());
+      return store;
+    },
     /** Worker run `id`'s pi terminal, once its front is handed over. */
     terminal: async (id) => {
       await until(async () => (await server.store.agentAttaches.of(id)).some((row) => row.cli === "pi"), 60_000, "its terminal's front");
@@ -279,10 +284,10 @@ for (const way of ["the page's Stop", "Esc in its terminal"]) {
 const ROUNDS = 20;
 for (const way of ["the page's Stop", "Esc in its terminal"]) {
   const skip = way === "Esc in its terminal" ? NO_TERMINAL : false;
-  // Two servers over one store where the store takes two (Postgres); one over SQLite, which takes one.
+  // Half the rounds the tool writes over a connection of its own, the person through the server.
   test(`d) ${way}: the person's message and the team's at the same moment, ${ROUNDS} rounds: never a turn the team opened alone`, { timeout: 900_000, skip }, async (t) => {
     const one = await teamed(t);
-    const two = onPostgres ? await one.second() : one.server();
+    const apart = await one.apart();
     const { run, terminal, hold } = await atWork(one, "a", way);
     let landed = 0;
     let turn = hold;
@@ -291,9 +296,8 @@ for (const way of ["the page's Stop", "Esc in its terminal"]) {
       turn.release();
       await one.settle(2);
       const person = `PERSON-${round}.`, team = `TEAM-${round}.`;
-      const api = round % 4 < 2 ? one.server().api : two.api;
-      const writes = () => api("POST", `/runs/${run}/messages`, { content: person });
-      const asks = () => one.call({ action: "message", name: "a", content: team });
+      const writes = () => one.api("POST", `/runs/${run}/messages`, { content: person });
+      const asks = () => one.call({ action: "message", name: "a", content: team }, one.lead, round % 4 < 2 ? undefined : apart);
       // Which goes first changes each round, and how long the other waits, from none at all.
       const [first, second] = round % 2 === 0 ? [writes, asks] : [asks, writes];
       const gap = [0, 10, 50, 200, 500][Math.floor(round / 2) % 5];
