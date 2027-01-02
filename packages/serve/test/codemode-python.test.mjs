@@ -14,6 +14,7 @@ import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { HOST_RESULT_MAX_CHARS } from "@parcha/agentrun-kernel";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
+import { heldClock } from "./held-clock.mjs";
 import { queue, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
 const { CODEMODE, metaTools } = await import("../dist/runner/meta-tools.js");
@@ -209,22 +210,42 @@ function running(pid) {
   }
 }
 
-test("a Python script past its deadline ends there, and the tool call it waits on is cut with it", async () => {
+test("a Python script past its deadline ends there, and the tool call it waits on is cut with it", async (t) => {
   let seen = "not called";
+  let late = () => {};
+  const entered = Promise.withResolvers();
   const nested = {
     call: (_name, _args, _key, signal) => new Promise((resolve, reject) => {
       seen = "waiting";
-      const late = setTimeout(() => ((seen = "never cut"), resolve({ text: "slow done", fresh: true })), 5_000);
-      signal?.addEventListener("abort", () => (clearTimeout(late), (seen = "cut"), reject(signal.reason)), { once: true });
+      // The tool's own answer: given once the deadline has passed, if the call still waits then.
+      late = () => {
+        if (seen !== "waiting") return;
+        seen = "never cut";
+        resolve({ text: "slow done", fresh: true });
+      };
+      signal?.addEventListener("abort", () => ((seen = "cut"), reject(signal.reason)), { once: true });
+      entered.resolve();
     }),
     memo: async (_key, value) => value,
   };
-  const began = Date.now();
-  const answer = await runPython('await tools.read_file({})\nreturn "done"', TOOLS, nested, new AbortController().signal, { ms: 500 });
+  // The deadline passes on the test's clock, once the call is in the tool. Monty bounds its own time by the real clock, so
+  // the script is given enough of it.
+  const clock = heldClock(t);
+  const result = runPython('await tools.read_file({})\nreturn "done"', TOOLS, nested, new AbortController().signal, { ms: 60_000 });
+  let answer;
+  try {
+    await Promise.race([entered.promise, result.then((early) => assert.fail(early.text))]);
+    assert.deepEqual(clock.waiting(), [60_000], "the script's deadline, armed once");
+    clock.tick(60_000);
+    late();
+    answer = await result;
+  } finally {
+    clock.restore();
+    late();
+  }
   assert.equal(seen, "cut", "the tool saw the deadline's abort");
   assert.equal(answer.isError, true, answer.text);
-  assert.equal(answer.text, "The script failed: the script ran past 500 ms.");
-  assert.ok(Date.now() - began < 4_000, `ended ${Date.now() - began} ms in`);
+  assert.equal(answer.text, "The script failed: the script ran past 60000 ms.");
 });
 
 test(`a Python script that prints more than ${HOST_RESULT_MAX_CHARS} characters ends there in the limit's words, its kept output within the bound`, async () => {
