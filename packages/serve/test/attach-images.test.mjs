@@ -4,11 +4,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { test } from "node:test";
+import { crc32 } from "node:zlib";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { attachableImages, notAttached, unattachable } from "../dist/attach-images.js";
 import { redactedAnswer } from "../dist/key-refusal.js";
 import { sessionProvider } from "../dist/port-models.js";
-import { cutAnswer } from "../dist/tools.js";
+import { heldRedactor, secretRedactor } from "../dist/runner/redact.js";
+import { answersCutInside, cutAnswer } from "../dist/tools.js";
 import { stranger } from "./fixtures/stranger.mjs";
 
 // A real 640x400 PNG and a real 640x313 JPEG headless Chrome captured of a page, each's base64 past the 8,192 characters
@@ -32,6 +34,69 @@ test("the run's cut on a tool's answer keeps an image block's data whole only wh
   assert.equal(answer({ type: "image", data: Buffer.concat([pngBytes, Buffer.from(held)]).toString("base64"), mimeType: "image/png" }).data, "[redacted]");
   // The key as text, on a block of another type, is cut as before.
   assert.equal(answer({ type: "resource", data: held }).data, "[redacted]");
+});
+
+// A private ancillary PNG chunk just before IEND, with a valid length and CRC even when its padding holds text.
+function paddedImage(value = "", inside = false) {
+  const padding = Buffer.alloc(20_000);
+  if (inside) padding.write(value, 10_000);
+  const body = Buffer.concat([Buffer.from("paDd"), padding, Buffer.from(inside ? "" : ` ${value} `)]);
+  const chunk = Buffer.alloc(body.length + 8);
+  chunk.writeUInt32BE(body.length - 4);
+  body.copy(chunk, 4);
+  chunk.writeUInt32BE(crc32(body), body.length + 4);
+  const data = Buffer.concat([pngBytes.subarray(0, -12), chunk, pngBytes.subarray(-12)]).toString("base64");
+  const block = { type: "image", mimeType: "image/png", data };
+  assert.equal(unattachable(block), undefined);
+  return block;
+}
+
+const value = "example-held-789xyz";
+const known = secretRedactor([value]);
+const clean = paddedImage();
+
+test("a clean PNG with 20,000 zero bytes reaches the model whole through cutAnswer", () => {
+  assert.ok(cutAnswer({ content: [clean] }, known).content[0].data === clean.data);
+});
+
+test("answersCutInside keeps a clean padded PNG and checks values acquired during execution", async () => {
+  const cut = heldRedactor(secretRedactor(["another-held-value"]));
+  const tool = answersCutInside({ name: "screenshot", async execute() {
+    cut.hold([value]);
+    return { content: [clean, paddedImage(value)] };
+  } }, cut);
+  const { content } = await tool.execute("call", {}, new AbortController().signal);
+  assert.ok(content[0].data === clean.data);
+  assert.equal(content[1].data, "[redacted]");
+});
+
+const shape = `sk-${"aB3cD".repeat(9)}`;
+for (const [form, text, inside] of [
+  ["literal", value, false],
+  ["base64", Buffer.from(value).toString("base64"), false],
+  ["hex", Buffer.from(value).toString("hex"), false],
+  ["percent-encoded", [...Buffer.from(value)].map((byte) => `%${byte.toString(16)}`).join(""), false],
+  ["literal inside the padding", value, true],
+  ["secret shape", shape, false],
+  ["secret shape inside the padding", shape, true],
+]) {
+  test(`the picture is withheld for a ${form} match`, () => {
+    assert.ok(cutAnswer(paddedImage(text, inside), known).data === "[redacted]");
+  });
+}
+
+test("a cut without heldValues still checks decoded bytes with its text cut", () => {
+  const cut = (text) => known(text);
+  assert.equal(cutAnswer({ type: "image", mimeType: "image/png", data: png }, cut).data, png);
+  assert.equal(cutAnswer(clean, cut).data, "[redacted]");
+  assert.equal(cutAnswer(paddedImage(value), cut).data, "[redacted]");
+});
+
+test("text beside the picture and non-image data still pass through the text cut", () => {
+  const text = `before ${value} ${"x".repeat(20_000)} after`;
+  const { content } = cutAnswer({ content: [clean, { type: "text", text }, { type: "resource", data: clean.data }] }, known);
+  assert.equal(content[1].text, "before [redacted] [redacted] after");
+  assert.equal(content[2].data, "[redacted]");
 });
 
 test("an image is attachable only with a known type, data that is base64, bytes of the type it names, and a header that says its size", () => {
