@@ -41,6 +41,8 @@ export type RunReason =
   | { kind: "for_now"; reason: "working" | "saving" | "unreadable" }
   | { kind: "for_good"; reason: "removed" | "holds_place" };
 
+export const IMPORT_PAGE_MS = 115_000;
+
 type ImportPage = {
   deadline: number;
   outstanding: boolean;
@@ -74,7 +76,7 @@ async function holdTarget(settings: Settings, id: string, deadline: number) {
 // Discovery and all parts of an automatic request share the same hold and budget.
 export async function withImportPage<T>(store: Pick<Store, "runs" | "settings">, disks: string[], dry: boolean,
     openSource: ImportPage["openSource"], run: (page: ImportPage) => Promise<T>, targetId?: string): Promise<T> {
-  const page = { deadline: Date.now() + 115_000, outstanding: false, openSource, switched: new Set<string>() };
+  const page = { deadline: Date.now() + IMPORT_PAGE_MS, outstanding: false, openSource, switched: new Set<string>() };
   const release = await store.runs.openImportPage(disks, dry ? undefined : page.deadline);
   let releaseTarget;
   try {
@@ -184,9 +186,27 @@ function prepare(job: Import, deadline: number, step: object, only?: "source" | 
   };
 }
 
-async function execute(job: Import, deadline: number, step: { marker: string }, only?: "source" | "target") {
+type Comparison = Pick<Import, "page" | "disk" | "fromAgent" | "agentId" | "fromDisk" | "part" | "cursor">;
+
+/** Read both trees with the same inventory and fingerprints as an import. Neither mount permits writes. */
+export async function compareAgentPart(job: Comparison) {
+  const { deadline } = job.page;
+  const step = { marker: randomUUID(), part: job.part, sync: syncMetaOf(job.part), syncMax: SYNC_META_MAX,
+    dry: true, compare: true, cursor: job.cursor, sourceOnly: false, skipSummary: true, cleanup: [],
+    budget: deadline - Date.now(), until: deadline - 3000 };
+  try {
+    const report: Report = await execute({ ...job, dry: true }, deadline, step);
+    checkReport(report);
+    return pageReport(report, {}, step.sync);
+  } catch (error) {
+    if (error instanceof MissingMount) return { ...empty(), same: false };
+    throw error;
+  }
+}
+
+async function execute(job: Comparison & { dry: boolean }, deadline: number, step: { marker: string; compare?: boolean }, only?: "source" | "target") {
   const source = { disk: job.fromDisk, subdirectory: agentFolderKey(job.fromAgent), readOnly: true } as const;
-  const target = { disk: job.disk.id, subdirectory: agentFolderKey(job.agentId), readOnly: false, queueMs: 10000 } as const;
+  const target = { disk: job.disk.id, subdirectory: agentFolderKey(job.agentId), readOnly: step.compare === true, queueMs: 10000 } as const;
   const fromServer = only !== "target" && job.page?.switched.has(source.disk);
   // A source-only retry omits the missing destination tree. Its separate
   // record can still be there. Discovery alone never consults the target.
@@ -339,7 +359,7 @@ type PageOptions = { inferred?: boolean; skipSummary?: boolean };
 
 export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   const { inferred, skipSummary } = options;
-  const deadline = job.page?.deadline ?? Date.now() + 115_000;
+  const deadline = job.page?.deadline ?? Date.now() + IMPORT_PAGE_MS;
   const { settings, disk, fromDisk, fromAgent, agentId, workspace, move } = job;
   const key = "archil.import-move." + hash(JSON.stringify([workspace, disk.id, agentId, fromDisk, fromAgent, move]));
   const previous = await settings.get(key) as Journal | undefined;

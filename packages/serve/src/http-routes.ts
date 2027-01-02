@@ -187,6 +187,7 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "readWorkspaceDiskFile" },
   { method: "PUT", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "writeWorkspaceDiskFile" },
   { method: "DELETE", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "deleteWorkspaceDiskFile" },
+  { method: "POST", pattern: /^\/workspace\/disk\/runs\/switch$/, name: "switchWorkspaceDiskRuns" },
   { method: "POST", pattern: /^\/workspace\/disk\/import$/, name: "importWorkspaceDiskFolder" },
   { method: "GET", pattern: /^\/workspace\/disk\/model-logins\/([^/]+)$/, name: "readSealedModelLogin" },
   { method: "PUT", pattern: /^\/workspace\/disk\/model-logins\/([^/]+)$/, name: "writeSealedModelLogin" },

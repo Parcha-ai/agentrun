@@ -154,9 +154,9 @@ export type ImportExec = {
     /** Omitted only to remove staging files from the target. */
     readonly source?: { disk: string; subdirectory: string; readOnly: true };
     readonly record_source?: { disk: string; subdirectory: string; readOnly: true };
-    readonly record_target?: { disk: string; subdirectory: string; readOnly: false; queueMs: number };
+    readonly record_target?: { disk: string; subdirectory: string; readOnly: boolean; queueMs: number };
     /** Omitted only to read the source when the target folder does not exist. */
-    readonly target?: { disk: string; subdirectory: string; readOnly: false; queueMs: number };
+    readonly target?: { disk: string; subdirectory: string; readOnly: boolean; queueMs: number };
   };
 };
 

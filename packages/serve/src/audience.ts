@@ -78,7 +78,7 @@ const OPERATOR = [
   // A script run here whose calls the backend answers (remote-script.ts): its users' code mode over the backend's own API.
   "answerScript", "startScript", "stopScript",
   // An agent's folder copied from another disk onto the workspace's own (workspace/disk-import.ts): the server's token.
-  "importWorkspaceDiskFolder",
+  "importWorkspaceDiskFolder", "switchWorkspaceDiskRuns",
   // A host's sealed model login at its reserved place on the workspace's disk (model-login-store.ts): the server's token.
   "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin",
 ];
