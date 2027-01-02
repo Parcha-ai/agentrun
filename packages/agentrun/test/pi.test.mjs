@@ -15,6 +15,7 @@ import { test } from "node:test";
 import xterm from "@xterm/headless";
 import { runLocal } from "../lib/cli.mjs";
 import { CLI_USER_AGENT } from "../lib/own.mjs";
+import { keepLastRun } from "../lib/pane.mjs";
 import { PI, PI_MODEL } from "../lib/pi.mjs";
 import { checkout, terminalEnds } from "./pane-support.mjs";
 import { scratch } from "./support.mjs";
@@ -179,6 +180,39 @@ const drawn = (run) => until(async () => run.over() || (await run.term.screen())
 const within = (promise, ms = 10_000) => Promise.race([promise, sleep(ms, "still going", { ref: false })]);
 
 const SANDBOX = { harness: "pi", computer: { kind: "sandbox", provider: "docker" } };
+
+for (const computer of [null, { kind: "browser" }]) {
+  for (const args of [["--run", "run-7"], ["--continue"]]) {
+    for (const task of [[], ["--task", "go on"]]) {
+      test(`pi ${[...args, ...task].join(" ")} names the message command for an ended run with ${computer ? "a browser" : "no computer"}`, async (t) => {
+        const { base, seen, run } = await standIn(t, { status: "completed", answers: [403] });
+        run.computer = computer;
+        const { env } = scratch("pi");
+        keepLastRun(env, "pi", { base }, run.run_id);
+        let err = "";
+        const io = { stdin: { isTTY: true }, stdout: { isTTY: true }, stderr: { write: (text) => (err += text) } };
+        const code = await runLocal(PI, ["pi", ...args, ...task, "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
+        assert.equal(code, 1);
+        assert.deepEqual(seen.requests, ["GET /v2/runs/run-7"]);
+        assert.deepEqual(seen.upgrades, []);
+        assert.equal(err, `Run run-7 has no terminal: pi's opens on a run in a sandbox.\nagentrun runs message run-7 --content TEXT --base-url ${base}\n`);
+      });
+    }
+  }
+}
+
+for (const [label, reads] of [
+  ["a sandbox", () => ({ status: "running", computer: { kind: "sandbox" } })],
+  ["no computer field", () => ({ status: "running" })],
+  ["a failed read", (n) => n === 1 ? null : undefined],
+]) test(`pi --run attaches with ${label}`, async (t) => {
+  const { base } = await standIn(t, { reads });
+  const run = pi(t, ["--run", "run-7", "--base-url", base]);
+  await drawn(run);
+  assert.equal(run.over(), false, run.err());
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+});
 
 test("agentrun pi with no flags on AgentRun cloud: the pi agent made for you on a sandbox, on particle-1, a blank run of it, its TUI attached at /attach/pi on the CLI's key; Ctrl+D leaves the run going and says how to come back", { timeout: 60_000 }, async (t) => {
   const { seen, base } = await standIn(t, { hosted: true });
