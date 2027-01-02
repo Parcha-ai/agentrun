@@ -2361,15 +2361,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   };
   /** A client's stop of the turn at work, on the run's record. What it returns waits for its write. */
   const stopOnRecord = (from: "terminal" | "message"): (() => Promise<void>) => {
+    // A press in the terminal alone: a stop that may have come through the API has its own command row.
+    const escapedAt = from === "terminal" ? pressedAt : undefined;
     // At once, not at the turn's end, which a call that lets go late holds up. A claim that takes the turn up from then on
     // finds it stopped. pi's own is written ahead of the cut, whose mark in pi's record names nobody.
-    if (cliRecord || specNow?.record === "loop") return async () => cliRecord?.stopped(() => stopLeaves(true));
+    if (cliRecord || specNow?.record === "loop") return async () => cliRecord?.stopped(() => stopLeaves(true), escapedAt);
     if (!harness || !root || turnNow === undefined || session?.state !== "open_turn" || piStop?.turn === turnNow) return async () => {};
     // A press in the terminal is a person's stop. A message's stop may come from the API, so held() is asked.
     if (from === "message" && specNow?.attached?.held() !== true) return async () => {};
     const [on, conversation, givenBack] = [harness, root.id, stopLeaves(true)];
     piStop = { turn: turnNow, givenBack };
-    const written = on.commit((tx) => tx.appendEntry(conversation, heldRow(givenBack, now()) as never), context);
+    const written = on.commit((tx) => tx.appendEntry(conversation, heldRow(givenBack, now(), [], escapedAt) as never), context);
     // Its failure is the caller's, who waits for it once the turn is told to stop, and the row is the turn's end's to write.
     written.catch(() => void (piStop = undefined));
     return async () => void (await written);
@@ -5459,6 +5461,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             for (const id of [...shutOut, ...(await withdrawTeam(session!, teamCommands))]) await deps.refuse?.(id, PERSON_STOPPED);
             deps.turnEscaped?.();
           }
+          // A stopped turn whose Esc an earlier claim saw pressed has its end now: the lead and the senders hear of the stop
+          // here, since a run held for its terminal tells nothing else of it. Each once, however often it is asked.
+          else if (byPerson || (turn === fromRecord && recorded?.byPerson)) deps.turnEscaped?.();
           pressedAt = undefined;
           const settledEntries = await entriesOf(gate.journal, root.id, context);
           // The last stopped answer alone, and only until the next message: read again at each turn's end.
