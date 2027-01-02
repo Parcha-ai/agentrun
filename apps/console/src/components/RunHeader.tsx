@@ -78,7 +78,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   const [stopping, setStopping] = useState(false);
   // The questions before Stop team and Remove wake say one can still write only where the run takes a message. A stop ends
   // the turn, and with it the key of a run that spends only its caller's.
-  const writesAfterStop = !archived && run.on_model_key_spent !== "wait";
+  const writesAfterStop = !archived && run.on_model_key_spent !== "wait" && run.status !== "failed" && run.status !== "cancelled";
   const writesWithoutWake = !archived && !keyOnlyWords(run) && run.status !== "failed";
   // A capped run that has not ended, agentic or workflow, takes a raise here too, so a working one is raised before it pauses.
   const cap = run.cost?.cap_usd;

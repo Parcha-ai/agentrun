@@ -128,8 +128,10 @@ describe("what the questions before Stop team and Remove wake say of writing", (
     ["an ordinary run at work", atWork, `${STOPS} You can still write to the lead.`],
     ["an archived run at work", { ...atWork, archived_at: ARCHIVED }, STOPS],
     ["a run at work that waits on a spent model key", { ...atWork, on_model_key_spent: "wait" }, STOPS],
+    ["a failed lead with its team open", { status: "failed", error: { code: "harness_error", message: "The model stopped." } }, STOPS],
+    ["a cancelled lead with its team open", { status: "cancelled" }, STOPS],
   ] as const)("Stop team, %s", (_, over, words) => {
-    expect(question("Stop team", over)).toContain(words);
+    expect(question("Stop team", over as Partial<Run>)).toContain(words);
     if (words === STOPS) expect(document.body.textContent).not.toContain("You can still write");
   });
 
