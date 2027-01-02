@@ -121,13 +121,14 @@ type Report = {
   overlap: { count: number; same: boolean };
   refused: { count: number; paths: string[] };
   written: string[];
+  not_read?: number;
   /** Installed, but the page ended before the read-back. */
   unverified: string[];
   done: boolean;
   next: string | null;
 };
 
-const JOURNAL_MAX = 8 * 1024 * 1024;
+const JOURNAL_MAX = 3 * 1024 * 1024;
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const shortHash = (text: string) => hash(text).slice(0, 16);
 const unknown = () => new ApiError("upstream_failed", "The import result is not known. Try again with the same part and move.", { retryable: true });
@@ -498,13 +499,14 @@ function pageReport(report: Report, omitted: Record<string, number>, sync: strin
   const { counts, programs, same, different, extra, overlap, refused, written, done, next } = report;
   const left_out = { ...omitted };
   for (const [name, count] of Object.entries(report.left_out)) left_out[name] = (Object.hasOwn(left_out, name) ? left_out[name] : 0) + count;
-  return { counts, programs, left_out, same, different, extra, overlap, refused, written: written.filter(path => path !== sync).length, done, next };
+  return { counts, programs, left_out, same, different, extra, overlap, refused, written: written.filter(path => path !== sync).length,
+    ...(report.not_read ? { not_read: report.not_read } : {}), done, next };
 }
 
 type Page = Awaited<ReturnType<typeof copyAgentFolder>>;
 type SourceReport = { disk_id: string; parts: (Page & { part: string; run_id?: string })[]; closed?: boolean; source_absent?: boolean };
 
-function combine(total: ReturnType<typeof empty>, page: Page) {
+function combine(total: ReturnType<typeof empty> & Pick<Report, "not_read">, page: Page) {
   for (const kind of ["file", "folder", "link"] as const) {
     total.counts[kind].count += page.counts[kind].count;
     total.counts[kind].bytes += page.counts[kind].bytes;
@@ -515,6 +517,7 @@ function combine(total: ReturnType<typeof empty>, page: Page) {
   total.programs += page.programs;
   total.extra += page.extra;
   total.written += page.written;
+  if ("not_read" in page && page.not_read) total.not_read = (total.not_read ?? 0) + page.not_read;
   total.same &&= page.same && !("source_absent" in page);
   total.overlap.count += page.overlap.count;
   total.overlap.same &&= page.overlap.same;
