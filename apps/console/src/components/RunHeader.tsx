@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils";
 import { goBack } from "@/lib/back";
 import { ManageUsage } from "@/components/ChatGPTSignIn";
 import { basisNote, costOfCap, planNoDollars, planOf, runEnded, runLabel, soFar, soFarNote, tokensWords, when, runTitle } from "@/lib/format";
-import { agentArchived, NO_MESSAGES, runState, setbackWords, stateWords } from "@/lib/runState";
+import { agentArchived, keyOnlyWords, NO_MESSAGES, runState, setbackWords, stateWords } from "@/lib/runState";
 import type { RaiseAnswer, Run, RunUsage } from "@/lib/v2";
 import { modelLabel, runModel } from "@/lib/models";
 import { questionUnread } from "@/lib/pausedQuestion";
@@ -76,6 +76,10 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   const archivedAgent = agentArchived(run);
   const stopsTeam = !!team && (view.canStop || team.open);
   const [stopping, setStopping] = useState(false);
+  // The questions before Stop team and Remove wake say one can still write only where the run takes a message. A stop ends
+  // the turn, and with it the key of a run that spends only its caller's.
+  const writesAfterStop = !archived && run.on_model_key_spent !== "wait" && run.status !== "failed" && run.status !== "cancelled";
+  const writesWithoutWake = !archived && !keyOnlyWords(run) && run.status !== "failed";
   // A capped run that has not ended, agentic or workflow, takes a raise here too, so a working one is raised before it pauses.
   const cap = run.cost?.cap_usd;
   // A run that waits on the person for something other than its cap (its served `pending`: an approval, a question, its
@@ -153,7 +157,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
                 : <a key={i} href={part.href} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">{part.label}</a>))}</p>
               {actions.onRemoveWake && <Button size="xs" onClick={() => setToRemove(wake.trigger_id)} disabled={!!actions.busy}>Remove wake</Button>}
               <ConfirmDialog open={toRemove === wake.trigger_id} title="Remove this wake?" confirm="Remove" onConfirm={() => { setToRemove(null); actions.onRemoveWake?.(wake.trigger_id); }} onCancel={() => setToRemove(null)}>
-                The run won't wake itself for this any more. You can still write to it.
+                The run won't wake itself for this any more.{writesWithoutWake && " You can still write to it."}
               </ConfirmDialog>
             </div>
           )}
@@ -169,7 +173,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
             {stopsTeam && <>
               <Button size="sm" onClick={() => setStopping(true)} disabled={!actions.onStop || !!actions.busy}><Square aria-hidden /> {actions.busy === "stop" ? "Stopping" : "Stop team"}</Button>
               <ConfirmDialog open={stopping} title="Stop the whole team?" confirm="Stop team" onConfirm={() => { setStopping(false); actions.onStop?.(); }} onCancel={() => setStopping(false)}>
-                The lead and all its workers stop, and none of them wakes by itself any more. You can still write to the lead.
+                The lead and all its workers stop, and none of them wakes by itself any more.{writesAfterStop && " You can still write to the lead."}
               </ConfirmDialog>
             </>}
             {view.canStop && !stopsTeam && (
