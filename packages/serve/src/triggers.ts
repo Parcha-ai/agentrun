@@ -1307,11 +1307,13 @@ export class Triggers {
     }
     if (!row) throw new ApiError("not_found", `no trigger ${id}`);
     // A wake turned off wakes nobody, and a worker's start starts none: not with a time that came before and still waits.
-    if ((wake || teamOf(was.target)) && body.enabled === false) await this.dropDue(id, wake ? WAKE_TURNED_OFF : START_TURNED_OFF);
+    let dropped = 0;
+    if ((wake || teamOf(was.target)) && body.enabled === false) dropped = await this.dropDue(id, wake ? WAKE_TURNED_OFF : START_TURNED_OFF);
     // Any other trigger's due firings stay: each is marked, and unmarked when turned on again, for drive to read at the
     // turn of one that waits for its host.
     else if (typeof body.enabled === "boolean") await this.markOff(id, !body.enabled);
-    if (wake && body.enabled === false) await this.wakesOff([was]);
+    // News only where this edit ended a wait: a wake that was off already, with nothing left to bring, changes nothing.
+    if (wake && body.enabled === false && (trigger.enabled || dropped > 0)) await this.wakesOff([was]);
     // Moved to another agent, its conversations were forgotten in the store's same write (Triggers.update): its next
     // event that opens starts a run of the agent it moved to.
     // Turned on again, a polled source forgets its cursor and last check, so its first poll watches from now, and is
@@ -1457,13 +1459,14 @@ export class Triggers {
   }
 
   /** Whether a wake of run `runId` that went with its connection or its source has a firing still to reach the run: that
-   *  one wakes it all the same (wakeRun), so the run has not ended. */
+   *  one wakes it all the same (wakeRun), so the run has not ended. Behind a launch hook none does: no delivery of a wake
+   *  that is off is taken (handedMessage). */
   private async wakeToCome(runId: string, agentId: string): Promise<boolean> {
+    if (this.deps.launchHook) return false;
     const gone = new Set((await this.store.triggers.list(agentId))
       .filter((row) => wakeOf(row.target) && (row.target as { run_id: string }).run_id === runId && (offReason(row.disabled) === "connection_lost" || offReason(row.disabled) === "source_unreadable"))
       .map((row) => row.id));
     if (gone.size === 0) return false;
-    if ((await this.store.triggers.wakesAtHost(runId)).some((firing) => gone.has(firing.triggerId))) return true;
     for (const id of gone) if ((await this.store.triggers.pending(id)).some((firing) => firing.status === "due")) return true;
     return false;
   }

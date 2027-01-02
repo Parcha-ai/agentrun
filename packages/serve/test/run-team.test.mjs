@@ -14,10 +14,10 @@ import { calls as vendorCalls } from "./fixtures/faux-vendor-api.mjs";
 import { pointerHash, savedSignIns, saveSignIn } from "../dist/sign-ins-store.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
-import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
+import { OFF_BY_PERSON, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
 import { fromAgent, startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
-import { teamWakeId } from "../dist/team-workers.js";
+import { ensureTeamWake, teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { sourceSnapshotsFolder } from "../dist/workspace/paths.js";
@@ -699,6 +699,27 @@ test("wakes turned off, cut off from their connection and archived write no news
   const now = await one.store().triggers.get(teamWakeId(quiet));
   assert.deepEqual([now.enabled, now.disabled, await newsFor(one, quiet)], [false, off.disabled, 0]);
   for (const run of runs) assert.equal(await endsTold(one, run, quiet), 0);
+});
+
+test("an edit tells a lead only where it turned a wake off: a wake that was off already tells nothing, however often the edit is sent", { timeout: 280_000 }, async (t) => {
+  const one = await teamed(t);
+  const runs = [await asleep(one, "a"), await asleep(one, "b")];
+  const [off, on] = [(await wakesOn(one, runs[0]))[0], (await wakesOn(one, runs[1]))[0]];
+  await endsRead(one);
+  const { triggers } = one.store();
+  assert.ok(await triggers.update(off.id, { enabled: false, nextAt: null, disabled: { at: new Date().toISOString(), reason: OFF_BY_PERSON } }));
+  // The lead's wake set again: both ends came before it.
+  await triggers.remove(teamWakeId(one.lead));
+  await sleep(5);
+  await ensureTeamWake(one.store(), { runId: one.lead, agentId: "lead" });
+  for (let n = 0; n < 2; n++) await turnedOff(one, off);
+  assert.equal(await newsFor(one), 0, "it was off already");
+  await turnedOff(one, on);
+  await hears(one, runs[1]);
+  await turnedOff(one, on);
+  for (let n = 0; n < 2; n++) await one.tick();
+  await one.is(one.lead);
+  assert.deepEqual([await endsTold(one, runs[1]), await endsTold(one, runs[0]), await newsFor(one)], [1, 0, 1]);
 });
 
 for (const stopped of [false, true]) test(`a lead whose turn broke off ${stopped ? "and that a person stopped then is opened by no news of its worker" : "is opened by its worker's end, once"}`, { timeout: 240_000 }, async (t) => {
