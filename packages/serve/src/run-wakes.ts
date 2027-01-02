@@ -126,6 +126,8 @@ function wakeText(told: readonly WakeTold[], kept: ReadonlySet<string>, most: nu
 /** Why a trigger's message to a run a person stopped is skipped, with AGENTRUN_RUN_WAKES on. */
 export const RUN_STOPPED = "The run is stopped: it goes on with a person's message, never a trigger's.";
 /** Why a wake was put off, dropped or put to rest, as its firing and its trigger say it. */
+/** A due wake of a run with the whole disk, while a runner that would give it a copy instead is there. */
+export const WAKE_EARLIER_RUNNER = "A runner of an earlier release is there: this run, which has the whole disk, is woken once none is.";
 export const WAKE_BEHIND_TURN = "The run is at work, or waits for a person: it is woken once its turn is over.";
 export const WAKE_GATHERS = "What else comes there is told with it.";
 export const WAKE_CANCELLED = "The run was cancelled: no wake goes on with it.";

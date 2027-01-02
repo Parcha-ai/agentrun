@@ -35,6 +35,8 @@ const diskKeyOf = (run: string, { disk, region }: LeftRevoke): string =>
 const AFTER_PREFIX = "archil_revoke_after:";
 const afterKeyOf = (run: string, epoch: number): string => `${AFTER_PREFIX}${run}:${epoch}`;
 
+const standsKeyOf = (run: string, epoch: number): string => `${AFTER_PREFIX}${run}:${epoch}:stands`;
+
 /** A remove left: the claim epoch it reaches up to, the disk its credentials are on, and when it was left (ms, the
  *  store's clock), which the janitor reads as a kept row's `until`. */
 export type LeftRevoke = { readonly epoch: number; readonly disk: string; readonly region?: string; readonly until: number };
@@ -54,7 +56,7 @@ function revokeOf(key: string, value: unknown): { run: string; left: LeftRevoke 
   if (!left) return undefined;
   if (key.startsWith(MOUNT_REVOKE_PREFIX)) return { run: key.slice(MOUNT_REVOKE_PREFIX.length), left };
   const { run } = value as Record<string, unknown>;
-  if (key.startsWith(AFTER_PREFIX)) return typeof run === "string" && key === afterKeyOf(run, left.epoch) ? { run, left } : undefined;
+  if (key.startsWith(AFTER_PREFIX)) return typeof run === "string" && (key === afterKeyOf(run, left.epoch) || key === standsKeyOf(run, left.epoch)) ? { run, left } : undefined;
   return typeof run === "string" && key === diskKeyOf(run, left) ? { run, left } : undefined;
 }
 
@@ -88,6 +90,20 @@ export async function leaveMountRevokeAfter(settings: Pick<Settings, "putIfAbsen
   const key = afterKeyOf(runId, left.epoch);
   const saved = await settings.putIfAbsent(key, { run: runId, epoch: left.epoch, disk: left.disk, ...(left.region ? { region: left.region } : {}), until: left.until });
   return async () => void (await settings.removeIf(key, saved));
+}
+
+/** Puts off run `runId`'s remove while a computer of it stands for its save, which needs the credential: asked at
+ *  `left.until`, that computer's deadline, or sooner once none stands (mountRevokesDue). */
+export async function leaveMountRevokeWhileStands(settings: Pick<Settings, "putIfAbsent">, runId: string, left: LeftRevoke): Promise<void> {
+  await settings.putIfAbsent(standsKeyOf(runId, left.epoch), { run: runId, epoch: left.epoch, disk: left.disk, ...(left.region ? { region: left.region } : {}), until: left.until });
+}
+
+/** No computer of run `runId` stands any longer: what was put off for one is asked at the next pass, from `now` on. */
+export async function mountRevokesDue(settings: Pick<Settings, "all" | "replaceIf">, runId: string, now: number): Promise<void> {
+  for (const { key, value } of await settings.all({ prefix: `${AFTER_PREFIX}${runId}:` })) {
+    const left = leftRevokeOf(value);
+    if (left && key === standsKeyOf(runId, left.epoch) && left.until > now) await settings.replaceIf(key, value, { ...(value as object), until: now });
+  }
 }
 
 /** Where the janitor's next pass over the left removes starts: at the first row, by key, after `after` (the last row a

@@ -2,6 +2,7 @@ import { type TeamBounds, TEAM_USUAL } from "./env-switch.js";
 import { createHash } from "node:crypto";
 import type { Mounts } from "./workspace/run-places.js";
 import { openToOutsiders } from "./workspace/outsiders.js";
+import { cantMountWords } from "./workspace/run-places.js";
 import { deviceKindsOf } from "./device-answers.js";
 import { forOneFolder, LIVE, type Offer, stays } from "./device-kinds/index.js";
 import { namesPaired } from "./workspace/attached-computers.js";
@@ -1010,7 +1011,9 @@ export interface StartDeps {
   readonly subagentsOffered?: (harness: string) => boolean;
   /** The one file system: `gives`, what a run started here is given of it (env-switch.ts oneFileSystemOn), written on its
    *  launch; `takes`, whether agent `agentId`'s runs can have it at all, asked for a worker's agent too. */
-  readonly oneFileSystem?: { readonly gives?: Mounts; takes(agentId: string): Promise<boolean>; triggers(agentId: string): Promise<readonly TriggerRow[]> };
+  readonly oneFileSystem?: { readonly gives?: Mounts; takes(agentId: string): Promise<boolean>; triggers(agentId: string): Promise<readonly TriggerRow[]>; /** Whether disk `diskId` is laid out to be mounted whole: a refusal says the disk, not the computer, where it is not. */ diskTakes?(diskId: string | undefined): Promise<boolean>; /** Whether a computer of `setting` can mount the disk `diskId` whole here: `diskId` absent where the run has none yet. */ mounts?(setting: ReturnType<typeof computerOfPlace>, diskId: string | undefined): Promise<boolean> };
+  /** Refuses a start that would get the whole disk while a runner of an earlier release is there (runner/presence.ts). */
+  readonly refuseWholeDisk?: () => Promise<void>;
   /** The server's team numbers (env-switch.ts teamBoundsFrom), written on the launch of a run whose agent leads a team. */
   readonly teamBounds?: TeamBounds;
   /** A new run id; defaults to a UUIDv7. */
@@ -1895,9 +1898,11 @@ const leadsOtherThanUsual = (revision: Revision, { open, starts }: TeamBounds): 
   return (open !== TEAM_USUAL.open || starts !== TEAM_USUAL.starts) && body.tools?.includes(TEAM_TOOL) === true && teamListOf(body.toolSettings).length > 0;
 };
 
+/** Why such a start is refused where the disk, not the computer, is what it lacks. */
+const DISK_NOT_LAID_OUT = "This run can't have the whole workspace's disk: it has no disk yet that is laid out to be mounted whole.";
 /** Why a start that would be given the workspace's whole disk is refused, naming the computer that can't mount it. */
 const wholeDiskRefusal = (computer: { readonly kind: string; readonly provider?: string }, existing: boolean): string =>
-  `This run can't have the whole workspace's disk: ${existing ? "its computer, which was there before the run," : computer.kind === "none" ? "the runner, where this agent's runs work with no computer of their own," : `its computer (a ${computer.provider} ${computer.kind})`} can't mount it.`;
+  cantMountWords(existing ? "its computer, which was there before the run," : computer.kind === "none" ? "the runner, where this agent's runs work with no computer of their own," : `its computer (a ${computer.provider} ${computer.kind})`);
 
 /** A run's launch from its create body, with every check the old start made before a run started, in the same order and
  *  words: the body's fields, the revision it pins, the input against its schema, the cap rules, the plane this host
@@ -2190,9 +2195,12 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     const triggers = await deps.oneFileSystem?.triggers(entry.agent.id).catch(() => undefined);
     return triggers === undefined || openToOutsiders({ ...(trigger ? { trigger } : {}), ...(hostScope ? { hostScope } : {}) }, triggers);
   })();
-  // No computer here mounts the workspace's disk itself yet, so a start that would be given the whole of it is refused.
-  if (askedWhole && !reached) throw invalid([{ field: "one_file_system", reason: "not_allowed", message: wholeDiskRefusal(setting, existing !== undefined), fix: "Remove one_file_system: the run then starts without the whole disk." }]);
-  const oneFolder = asked === "workspace" && reached ? "agent" : asked;
+  // Given only where the run's computer can mount its disk: a start that asks for it elsewhere is refused, and one that
+  // would take it over from its lead has the agent's folder.
+  const whole = asked === "workspace" && !reached && (await deps.oneFileSystem?.mounts?.(setting, archilDisk?.diskId)) === true;
+  if (askedWhole && !reached && !whole) throw invalid([{ field: "one_file_system", reason: "not_allowed", message: archilDisk?.diskId !== undefined && (await deps.oneFileSystem?.diskTakes?.(archilDisk.diskId)) === false ? DISK_NOT_LAID_OUT : wholeDiskRefusal(setting, existing !== undefined), fix: "Remove one_file_system: the run then starts without the whole disk." }]);
+  const oneFolder = asked === "workspace" && !whole ? "agent" : asked;
+  if (oneFolder === "workspace") await deps.refuseWholeDisk?.();
   // Where a person is, a contact, when they are free: where what the run writes may outlast it, for others to read, the
   // question says so first. On a computer that is a person's own, or that was there before the run, none is asked for, nor on its agent's one
   // folder, where the agent's other runs read what it is given. A run with no computer works in a folder of its own.

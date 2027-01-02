@@ -128,7 +128,11 @@ import { networkPolicy, savedNetwork } from "./computer-network.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
 import { egressOpenHere, noNetworkRefusal, RUN_EGRESS_OPEN, runEgressIssues } from "./run-egress.js";
 import { extendKept, keptEnd, keptList, requestEnd, startKeepPass, teardownKeeps } from "./workspace/keep-computer.js";
-import { computerDepsFrom, dockerLimitsOf, listedImagesOf } from "./workspace/computer-deps.js";
+import { type ComputerDepsOptions, computerDepsFrom, dockerLimitsOf, listedImagesOf } from "./workspace/computer-deps.js";
+import { endBeforeDelete } from "./workspace/end-before-delete.js";
+import { keptProviders } from "./workspace/computer-janitor.js";
+import { SAVE_NOW_MS } from "./workspace/kept-save.js";
+import { readyForWholeDisk } from "./workspace/server-files.js";
 import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
 import { API_KEY_SETTING, API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
@@ -169,7 +173,7 @@ import { heldAccess } from "./runner/login-egress.js";
 import { earlierRuns } from "./earlier-run.js";
 import { earlierFolderKey, folderGoingKey } from "./workspace/earlier-folder-row.js";
 import { refuseCopied, runCopies } from "./workspace/run-copies.js";
-import { commandSecondsKnown, existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, turnCostKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
+import { commandSecondsKnown, existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, turnCostKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, refuseWholeDiskWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun, turnCostOf } from "./runs-over-store.js";
 import { hostCapIssues, hostCapOf } from "./host-cap.js";
@@ -389,7 +393,7 @@ import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, agentW
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerEvents } from "./workspace/agent-computer-event.js";
 import { forgetSdkInbox } from "./sdk/runs.js";
-import { agentComputerOf, agentComputerView, agentDirName, agentFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRecordingsWorkspace, serverRunWorkspace, settingOf, type ShellPlace, storeLedger } from "./workspace/index.js";
+import { agentComputerOf, agentComputerView, agentDirName, agentFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerMountsDisk, computerReadiness, dockerHostAddressesOf, isWorkspaceError, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRecordingsWorkspace, serverRunWorkspace, settingOf, type ShellPlace, storeLedger } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
@@ -573,6 +577,8 @@ export type ServeOptions = {
    *  test's fakes, for the server's own Archil calls (a launch's disk read, the settings' test, an agent's disk removed,
    *  a deleted agent's run folder removed from a disk its launch named). */
   archilControl?: ArchilRoutesOptions["control"];
+  /** A test's seam: another maker of the computer providers the server itself calls (a deleted run's computer). */
+  computerLoad?: ComputerDepsOptions["load"];
   /** How long an uploaded file no run names is kept on the uploads disk in Mode 2 (uploads-archil.ts): a duration such
    *  as 7d, or "off". Default AGENTRUN_UPLOAD_RETENTION, else 7d. */
   uploadRetention?: string;
@@ -1190,9 +1196,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
       lost_turns: true,
-      /** Whether a start with `one_file_system: "workspace"` can be given the workspace's whole disk here: no computer
-       *  mounts the disk itself yet. */
-      whole_disk: false,
+      /** Whether a start with `one_file_system: "workspace"` can be given the workspace's whole disk here: folders are on
+       *  Archil disks, a provider ready here mounts a shared disk, and every runner knows the field. Which run gets it is
+       *  asked at its start (runs-over-store.ts). The capabilities route answers it; false here, where no server's options
+       *  are read. */
+      whole_disk: false as boolean,
       /** A run started in a workspace (the workspace header, taken on an API-only server alone) whose `archil_disk` is that workspace's own disk learns as a
        *  run on its agent's disk does (launchDiskOf), so a host names that disk only on a server that says so. */
       workspace_disk_learns: switched.apiOnly === true,
@@ -2374,7 +2382,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** In Mode 2, this server's Archil region now where it has no serverless exec (archil-settings.ts noExecRegionOf), read
    *  as the claim reads it (the environment's settings, else the saved ones); else undefined. */
   const noExecNow = async (): Promise<string | undefined> => noExecRegionOf(await loadArchilSettings(store, process.env));
-  const keepComputers = computerDepsFrom({ env, store, data, sealKey: seal.key }).computerDeps;
+  const keepComputers = computerDepsFrom({ env, store, data, sealKey: seal.key, ...(options.computerLoad ? { load: options.computerLoad } : {}) }).computerDeps;
   let keptRuns: Set<string> | undefined;
   const seenKeeps = (ids: string[]) => { keptRuns = new Set(ids); };
   const keepDeps = { seenKeeps, store, data, computers: keepComputers, env, sealKey: seal.key, now: Date.now, log };
@@ -2487,6 +2495,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const region = await existingRegionAt(named.provider, kept);
     if (region === undefined) throw notOpenedHere();
     return { ...named, region };
+  };
+  /** Whether some run here could be given its workspace's whole disk now (features.whole_disk): a sandbox provider ready
+   *  here mounts a shared disk, as a start asks of its own computer (oneFileSystem.mounts), and every runner knows it. */
+  const wholeDiskHere = async (): Promise<boolean> => {
+    if ((await modeNow()) !== 2) return false;
+    await refuseWholeDiskWhileEarlierRunner(store.runners);
+    const settings = archilProviderSettings(await loadArchilSettings(store, process.env));
+    for (const { id, sharedMount } of claimRegistry().PROVIDERS) {
+      if (sharedMount && (await computerMountsDisk({ kind: "sandbox", provider: id }, claimRegistry(), runnerKeys(), settings))) return true;
+    }
+    return false;
   };
   /** Whether a run can work on such a computer here now (features.existing_computer). */
   const existingComputersHere = async (): Promise<boolean> => {
@@ -2862,6 +2881,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     oneFileSystem: {
       ...(oneFileSystemOn(env) ? { gives: "agent" as const } : {}),
       triggers: (agentId) => store.triggers.list(agentId),
+      diskTakes: async (diskId) => diskId !== undefined && (await modeNow()) === 2 && (await readyForWholeDisk(store, diskId)),
+      mounts: async (setting, diskId) => diskId !== undefined && (await modeNow()) === 2 && (await readyForWholeDisk(store, diskId)) && (await computerMountsDisk(setting, claimRegistry(), runnerKeys(), archilProviderSettings(await loadArchilSettings(store, process.env)))),
       // Not where each run has a uid of its own and its folder is on this machine: the agent's folder is no slot's to
       // write. Nor where the folder may still hold the copies of a project it was synced with: only one that is not there does not.
       takes: async (agentId) => !(isolation === "uid" && !(await loadArchilSettings(store, env))) && (await lstat(sourceSnapshotsFolder(data, agentId)).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT")),
@@ -2884,6 +2905,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     refuseSharedUser: (harness: string) => refuseHarnessSharingUser(store.runners, store.settings, harness),
     // A start with its own denies while a runner that would read its launch without them is there (runner/presence.ts).
     refuseRunToolDenies: () => refuseRunToolDeniesWhileEarlierRunner(store.runners),
+    refuseWholeDisk: () => refuseWholeDiskWhileEarlierRunner(store.runners),
     refuseRunKeyWait: () => refuseRunKeyWaitWhileEarlierRunner(store.runners, beside),
     mediaReady: () => mediaRunnersReady(store.runners, store.settings).catch(() => false),
     runBodyIssues,
@@ -3747,6 +3769,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await store.settings.remove(earlierFolderKey(runId));
       await forgetLearningWork(store.settings, runId);
       await forgetKept("run", runId);
+    },
+    endComputer: async (runId) => {
+      await endBeforeDelete({ store, providerOf: keptProviders({ computers: keepComputers, env, sealKey: seal.key, store }), server: () => serverIdOf(store), saveMs: SAVE_NOW_MS, now: () => store.sealedKeys.clock() }, runId, RUN_AGAIN);
     },
     forgetLeftMark: async (runId) => {
       await forgetPlace(store, runId);
@@ -4805,7 +4830,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (provider === GO_HOST_LOGIN && !runsOpenCode) continue;
         if ((await loginEgressUnkept(store.runners, store.settings, base, provider).catch(() => "unread")) === undefined) loginProviders.push(provider);
       }
-      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, command_seconds: await commandSecondsKnown(store.runners).catch(() => false), files_from_run: await filesFromRunKnown(store.runners).catch(() => false), ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), ...(liveOn ? { live_location: true } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...turnCosts, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, ...(liveOn ? { routes: [...answer.features.workspaces.routes, ...LIVE_ROUTES.map((route) => route.name)].sort() } : {}), enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false) } };
+      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, command_seconds: await commandSecondsKnown(store.runners).catch(() => false), files_from_run: await filesFromRunKnown(store.runners).catch(() => false), ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), ...(liveOn ? { live_location: true } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...turnCosts, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, ...(liveOn ? { routes: [...answer.features.workspaces.routes, ...LIVE_ROUTES.map((route) => route.name)].sort() } : {}), enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false), whole_disk: await wholeDiskHere().catch(() => false) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)

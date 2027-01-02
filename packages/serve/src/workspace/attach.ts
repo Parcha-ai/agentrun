@@ -754,6 +754,7 @@ const shown = (back: MountReadBack): string => {
   if (back.kind === "sync") return `a synced folder under epoch ${back.epoch}`;
   const { exclusive, epoch } = held(back);
   const hold = exclusive === undefined ? "" : exclusive === true ? ", exclusive" : ", not exclusive";
+  if (back.kind === "archil" && back.shared) return `the shared disk ${back.disk} in ${back.region}, cwd ${back.cwd}${back.alone ? " alone" : ""}, hidden ${JSON.stringify(back.hidden ?? [])}, read-only ${JSON.stringify(back.readOnly ?? [])}${epoch === undefined ? "" : ` under epoch ${String(epoch)}`}`;
   return `${back.disk}:/${back.folder} in ${back.region}${hold}${epoch === undefined ? "" : ` under epoch ${String(epoch)}`}`;
 };
 const keyOf = (back: MountReadBack): string => ("other" in back ? `other ${back.other}` : `${back.kind} ${shown(back)}`);

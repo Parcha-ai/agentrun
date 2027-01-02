@@ -8,7 +8,7 @@
 #   revoke <disk> <region> <folder> [egress=<gateway>:<mount lane>:<data lane>]   the token on fd 0
 #
 # where <folder> is agents/<agent>/runs/<run>/work or agents/<agent>/workspace.
-#   share <disk> <region> agents/<agent> [readOnly=<name> ...] [hidden=<name> ...] [egress=...] [restart]
+#   share <disk> <region> agents/<agent> [readOnly=<name> ...] [hidden=<name> ...] [alone] [egress=...] [restart]
 #   serve
 #   checkin [end]
 #
@@ -66,6 +66,8 @@ SHARED_BINARY=/opt/archil-shared/usr/bin/archil
 UMOUNT=/usr/bin/umount
 PASSWD=/etc/passwd
 MP=/workspace
+# share ... alone: the agent's folder alone is mounted, at $MP/agents/<agent>.
+alone=
 MOUNTS=/proc/self/mounts
 PROC_ROOT=/proc
 PYTHON=/usr/local/bin/python3
@@ -151,6 +153,7 @@ take() {
     gate "$mode"
     listed any && failed "$MP is already mounted"
     quiet
+    [ -z "$alone" ] || under
     mount_shared 9<&-
     return
   fi
@@ -189,8 +192,9 @@ share() {
     case "$opt" in
       restart) [ "$mode" = hold ] || refuse "give restart once"; mode=end; continue ;;
       egress=*) [ -z "$way" ] || refuse "give egress once"; way=$opt; continue ;;
+      alone) [ -z "$alone" ] || refuse "give alone once"; alone=1; continue ;;
       readOnly=*|hidden=*) name=${opt#*=} ;;
-      *) refuse "share takes readOnly, hidden and egress options" ;;
+      *) refuse "share takes readOnly, hidden, alone and egress options" ;;
     esac
     matches "$name" '[.]?[A-Za-z0-9][A-Za-z0-9_-]{0,127}' || refuse "expected a top-level name"
     case " agents $readonly_names $hidden_names " in *" $name "*) refuse "reserved or repeated top-level name" ;; esac
@@ -199,6 +203,11 @@ share() {
       hidden=*) hidden_names="$hidden_names $name" ;;
     esac
   done
+  if [ -n "$alone" ]; then
+    # The disk's other top-level folders are not mounted at all, so there is nothing to protect or cover.
+    [ "$readonly_names$hidden_names" = repos ] || refuse "alone takes no readOnly or hidden"
+    readonly_names=
+  fi
   cd /
   HOME=/root
   ARCHIL_AUTO_UPGRADE=false
@@ -210,6 +219,27 @@ share() {
 failed() {
   printf 'agentrun-archil: %s\n' "$1" >&2
   exit 4
+}
+
+# alone: the place the agent's folder has under a mount of the whole disk, made of root's folders.
+under() {
+  mkdir -m 0755 "$MP/agents" && mkdir -m 0555 "$MP/$folder" || failed "cannot make $MP/$folder"
+  MP=$MP/$folder
+}
+
+# An alone mount's folders, empty again once it is let go.
+bare() {
+  [ -z "$alone" ] || rmdir "$MP" "${MP%/*}" 2>/dev/null || :
+}
+
+# serve and checkin: an agent's folder mounted alone is under $MP, not at it.
+find_alone() {
+  listed any && return 0
+  at=$(awk -v m="$MP/" '$3 == "fuse.archil" && index($2, m) == 1 {
+    path=substr($2, length(m)+1); source=$1; sub(/\[[a-z0-9-]+\]$/, "", source); tail=":/" path
+    if (path ~ /^agents\/[A-Za-z0-9][A-Za-z0-9_-]*$/ && substr(source, length(source)-length(tail)+1) == tail) print $2
+  }' "$MOUNTS")
+  if [ -n "$at" ]; then MP=$at alone=1; fi
 }
 
 # Drop groups and privilege exactly as init does, including for the access probes.
@@ -252,6 +282,7 @@ safe_image() {
 # Only a disk root (possibly with region) uses the second client. Never guess
 # from the presence of its executable, which every amd64 image has.
 shared_root() {
+  if [ -n "$alone" ]; then listed fuse.archil; return; fi
   awk -v m="$MP" '$2 == m && $3 == "fuse.archil" {
     sub(/\[[a-z0-9-]+\]$/, "", $1)
     if ($1 !~ /:\/.+/) found=1
@@ -260,7 +291,7 @@ shared_root() {
 
 # One mount only, with the kernel flags actually in effect.
 protected() {
-  awk -v m="$1" -v kind="$2" -v d="$disk" -v region="$region" '
+  awk -v m="$1" -v kind="$2" -v d="$disk${alone:+:/$folder}" -v region="$region" '
     $2 == m {
       n++
       opts="," $4 ","
@@ -474,17 +505,24 @@ rollback() {
     "$SHARED" unmount "$MP" >/dev/null 2>&1 || "$UMOUNT" -- "$MP" || failed "busy: rollback failed, keeping commands stopped"
   fi
   listed any && failed "busy: rollback left the disk mounted, keeping commands stopped"
+  bare
   resume
   exit 4
 }
 
 mount_shared() {
   trap rollback EXIT
-  ARCHIL_MOUNT_TOKEN=$token "$SHARED" mount "$disk" "$MP" --region "$region" </dev/null >/dev/null 2>&1 || failed "the shared Archil mount failed"
+  ARCHIL_MOUNT_TOKEN=$token "$SHARED" mount "$disk${alone:+:/$folder}" "$MP" --region "$region" </dev/null >/dev/null 2>&1 || failed "the shared Archil mount failed"
   token=
   awk -v m="$MP/" 'index($2,m)==1 {exit 1}' "$MOUNTS" || failed "unexpected mount inside $MP"
   "$MOUNT" -o remount,bind,rw,nosuid,nodev "$MP" || failed "could not set nosuid and nodev on $MP"
   protected "$MP" root || failed "expected only the requested Archil disk at $MP, nosuid and nodev"
+  if [ -n "$alone" ]; then
+    locked "${MP%/*}"
+    theirs "$MP"
+    trap resume EXIT
+    return
+  fi
   locked "$MP"
   for name in $readonly_names; do
     path=$MP/$name
@@ -504,12 +542,17 @@ mount_shared() {
   if mkdir -m 0755 "$cwd" 2>/dev/null; then
     "$CHOWN" -h "$TOOL_UID:$TOOL_UID" "$cwd" || failed "could not give the new agent directory to uid 2510"
   fi
-  [ ! -L "$cwd" ] && [ -d "$cwd" ] || failed "$cwd must be a real directory"
-  owner=$(stat -c %u "$cwd") || failed "cannot check the agent directory owner"
-  [ "$owner" = "$TOOL_UID" ] || failed "$cwd belongs to uid $owner, expected uid $TOOL_UID"
-  tool test -x "$cwd" && tool test -w "$cwd" || failed "the tool user cannot write $cwd"
+  theirs "$cwd"
   protected "$MP" root || failed "the disk disappeared"
   trap resume EXIT
+}
+
+# The agent's own directory: a real one, the tool user's.
+theirs() {
+  [ ! -L "$1" ] && [ -d "$1" ] || failed "$1 must be a real directory"
+  owner=$(stat -c %u "$1") || failed "cannot check the agent directory owner"
+  [ "$owner" = "$TOOL_UID" ] || failed "$1 belongs to uid $owner, expected uid $TOOL_UID"
+  tool test -x "$1" && tool test -w "$1" || failed "the tool user cannot write $1"
 }
 
 # Only the local binds and covers have to come off first. Restore them if
@@ -532,6 +575,7 @@ leave_shared() {
     "$UMOUNT" -c -- "$MP/${child#*:}" || exit 4
   done
   "$SHARED" unmount "$MP" 9<&- >/dev/null 2>&1 || exit 4
+  bare
   trap resume EXIT
   rm -f -- "$SOCK"
 }
@@ -583,6 +627,7 @@ route() {
 # they say so with exit 3.
 held() {
   [ "$#" -eq 0 ] || refuse "$verb takes no argument"
+  find_alone
   if ! listed fuse.archil; then
     printf 'agentrun-archil: nothing is mounted at %s\n' "$MP" >&2
     exit 3

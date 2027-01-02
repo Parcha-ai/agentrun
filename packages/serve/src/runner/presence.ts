@@ -636,7 +636,8 @@ export async function refuseLoginTurnWhileEarlierRunner(runners: Pick<Runners, "
 
 /** Refuses what brings run `moment` back to a claim while a runner that can't read its launch is there: its host's model
  *  login (refuseLoginTurnWhileEarlierRunner), or the computer it works on (EXISTING_COMPUTER_FLOOR). */
-export async function refuseTurnWhileEarlierRunner(runners: Pick<Runners, "live">, moment: { readonly modelLogin?: HostLoginProvider; readonly existingComputer?: true }, build: string = RUNNER_VERSION): Promise<void> {
+export async function refuseTurnWhileEarlierRunner(runners: Pick<Runners, "live">, moment: { readonly modelLogin?: HostLoginProvider; readonly existingComputer?: true; readonly wholeDisk?: true }, build: string = RUNNER_VERSION): Promise<void> {
+  if (moment.wholeDisk) await refuseWholeDiskWhileEarlierRunner(runners, build);
   await refuseLoginTurnWhileEarlierRunner(runners, moment.modelLogin, build);
   if (moment.existingComputer) await refuseExistingComputerWhileEarlierRunner(runners, build);
 }
@@ -645,6 +646,16 @@ export async function refuseTurnWhileEarlierRunner(runners: Pick<Runners, "live"
  *  login's turns used is on their journal entries as the plan's, which it does not read, so it could count it as paid. */
 export async function refuseLoginMoveWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
   await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and count what its login used as paid for");
+}
+
+/** The first release whose runner mounts a run's whole disk (run-places.ts mountsOf): an earlier one gives such a run a
+ *  copy of its agent's folder instead. */
+export const WHOLE_DISK_FLOOR = "0.1.0-beta.2000";
+const knowsWholeDisk = (version: string | null, server: string, row: RunnerRow): boolean => knowsSince(WHOLE_DISK_FLOOR, version, server) || ownRunners.has(runnerKeyOf(row));
+
+/** Refuses what would open a turn of a run that has the whole disk while such a runner is there. */
+export async function refuseWholeDiskWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsWholeDisk, "one_file_system", WHOLE_DISK_FLOOR, "it could claim this run and give it a copy of its agent's folder in place of the disk");
 }
 
 /** Whether every runner seen within RUNNER_STALE_MS knows `model_access` (knowsModelLogin), or none is there: half of

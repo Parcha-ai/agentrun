@@ -82,6 +82,10 @@ export interface AgentDeleteHost {
    *  Archil disk stays (a run's purge, or its agent's), so its own folder on that disk is deleted there too; with an
    *  external agent's delete that disk went whole. */
   forgetRun(agentId: string, runId: string, alone: boolean): Promise<void>;
+  /** A run deleted by itself whose computer mounts the disk: saved once, ended and read back as ended, before forgetRun
+   *  removes its folder; an ApiError (503 unavailable) while it has not ended (workspace/end-before-delete.ts). Asked by
+   *  purgeRun alone: a run that goes with its agent is given no such try. */
+  endComputer?(runId: string): Promise<void>;
   /** Asked before anything is deleted, with every run the delete takes: refuses while an import's copy of one stands. The
    *  copies such a page makes meanwhile are forgetRun's to refuse. Absent: the DELETE said that the copies go too. */
   refuseCopied?(runIds: readonly string[]): Promise<void>;
@@ -264,6 +268,8 @@ export async function purgeRun(host: AgentDeleteHost, runId: string): Promise<vo
   await checkUsage(host, [runId, ...made.map(one => one.id)]);
   await host.refuseCopied?.([runId, ...made.map(one => one.id)]);
   await endLearningWork(host, runId);
+  // After every refusal, so a refused DELETE leaves the computers as they were.
+  for (const one of [...made, run]) await host.endComputer?.(one.id);
   for (const one of made) await purgeOneOrRefuse(host, one.agentId, one.id, runId, true);
   await host.at?.("run_made_from_gone", runId);
   await host.forgetCopies(run.agentId, runId);

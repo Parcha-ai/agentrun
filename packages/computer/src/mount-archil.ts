@@ -139,8 +139,8 @@ export function archilRefusals(spec: ComputerSpec): Refusal[] {
 }
 
 /** Pick fields explicitly so no credential ever enters a label or a read-back. */
-function sharedSource({ kind, disk, region, cwd, hidden, readOnly }: SharedDisk): SharedDisk {
-	return { kind, shared: true, disk, region, cwd, ...(hidden && { hidden }), ...(readOnly && { readOnly }) };
+function sharedSource({ kind, disk, region, cwd, hidden, readOnly, alone }: SharedDisk): SharedDisk {
+	return { kind, shared: true, disk, region, cwd, ...(hidden && { hidden }), ...(readOnly && { readOnly }), ...(alone && { alone }) };
 }
 
 /** The shortest run of a token's characters (in any of its forms) that scrub takes out. */
@@ -430,7 +430,7 @@ function helper(verb: "share" | "mount" | "revoke" | "serve" | "checkin", mount?
 	if (mount) {
 		const way = egress === undefined ? [] : [`egress=${egress.gateway}:${egress.mountLane}:${egress.dataLane}`];
 		if (mount.shared) return [ARCHIL_HELPER, "share", mount.disk, mount.region, mount.cwd,
-			...(mount.readOnly ?? []).map(name => `readOnly=${name}`), ...(mount.hidden ?? []).map(name => `hidden=${name}`), ...way];
+			...(mount.readOnly ?? []).map(name => `readOnly=${name}`), ...(mount.hidden ?? []).map(name => `hidden=${name}`), ...(mount.alone ? ["alone"] : []), ...way];
 		return [ARCHIL_HELPER, verb, mount.disk, mount.region, mount.folder, ...way];
 	}
 	return [ARCHIL_HELPER, verb];
@@ -941,10 +941,12 @@ export function recordedMount(labels: Record<string, string> | undefined): Recor
 }
 
 /** A single disk root and exactly the protected top-level directories recorded for this computer.
- * The client may print either disk or disk:/ and append the region. A folder is never a disk root. */
+ * The client may print either disk or disk:/ and append the region. A folder is never a disk root. One mounted alone
+ * is the one mount under /workspace, at its own path, from that folder of the disk. */
 function sharedTable(rows: string[][], mount: SharedDisk): boolean {
-	const wanted = new Map<string, "disk" | "bind" | "cover">([[WORKSPACE, "disk"]]);
-	for (const name of ["repos", ...mount.readOnly ?? []]) wanted.set(`${WORKSPACE}/${name}`, "bind");
+	const wanted = new Map<string, "disk" | "bind" | "cover">([[mount.alone ? `${WORKSPACE}/${mount.cwd}` : WORKSPACE, "disk"]]);
+	const roots = mount.alone ? [`${mount.disk}:/${mount.cwd}`] : ["", ":", ":/"].map(suffix => mount.disk + suffix);
+	for (const name of mount.alone ? [] : ["repos", ...mount.readOnly ?? []]) wanted.set(`${WORKSPACE}/${name}`, "bind");
 	for (const name of mount.hidden ?? []) wanted.set(`${WORKSPACE}/${name}`, "cover");
 	for (const [source, path = "", type, options = ""] of rows) {
 		if (path !== WORKSPACE && !path.startsWith(WORKSPACE + "/")) continue;
@@ -953,7 +955,7 @@ function sharedTable(rows: string[][], mount: SharedDisk): boolean {
 		if (!kind || !flags.includes("nosuid") || !flags.includes("nodev") || !flags.includes(kind === "disk" ? "rw" : "ro")) return false;
 		if (kind === "cover") {
 			if (source !== "agentrun-hidden" || type !== "tmpfs" || !flags.includes("mode=700")) return false;
-		} else if (type !== "fuse.archil" || !["", ":", ":/"].some(suffix => source === mount.disk + suffix || source === mount.disk + suffix + `[${mount.region}]`)) return false;
+		} else if (type !== "fuse.archil" || !roots.some(root => source === root || source === `${root}[${mount.region}]`)) return false;
 		wanted.delete(path);
 	}
 	return wanted.size === 0;
@@ -1017,7 +1019,7 @@ export function sharedCommands(client: ComputerClient, mount: SharedDisk, timeou
 export function archilReadBack({ mounts, epoch, served, recorded }: { mounts: string; epoch: number | undefined; served: boolean; recorded?: ArchilSource }): MountReadBack | undefined {
 	const unescape = (field: string) => field.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 	const rows = mounts.split("\n").map((line) => line.split(" ").map(unescape));
-	const at = rows.filter(([, mountpoint]) => mountpoint === WORKSPACE).at(-1);
+	const at = rows.filter(([, mountpoint]) => mountpoint === (recorded?.shared && recorded.alone ? `${WORKSPACE}/${recorded.cwd}` : WORKSPACE)).at(-1);
 	if (at === undefined) return undefined;
 	const [source = "", , type = ""] = at;
 	if (type !== "fuse.archil") return { other: `a ${type} mount of ${source} at ${WORKSPACE}, not an Archil mount` };
@@ -1150,7 +1152,7 @@ export function mountWords(mount: MountReadBack, hold?: string): string {
 	if ("other" in mount) return mount.other;
 	if (mount.kind === "bind") return `a bind of ${mount.path}`;
 	if (mount.kind === "sync") return `a synced folder, epoch ${mount.epoch}`;
-	if (mount.shared) return `shared archil ${mount.disk} in ${mount.region}, cwd ${mount.cwd}, hidden ${JSON.stringify(mount.hidden ?? [])}, read-only ${JSON.stringify(mount.readOnly ?? [])}, epoch ${mount.epoch}`;
+	if (mount.shared) return `shared archil ${mount.disk} in ${mount.region}, cwd ${mount.cwd}${mount.alone ? " alone" : ""}, hidden ${JSON.stringify(mount.hidden ?? [])}, read-only ${JSON.stringify(mount.readOnly ?? [])}, epoch ${mount.epoch}`;
 	return `archil ${mount.disk}:/${mount.folder} in ${mount.region}, ${hold ?? (mount.exclusive ? "exclusive" : "not exclusive")}${mount.view === true ? `, the shared folders read-only at ${WORKSPACE_VIEW}` : ""}, epoch ${mount.epoch}`;
 }
 
@@ -1162,7 +1164,7 @@ function sameMount(read: MountReadBack, expected: MountReadBack): boolean {
 	return (
 		expected.kind === "archil" &&
 		read.shared === expected.shared &&
-		(!read.shared || (expected.shared === true && read.cwd === expected.cwd && JSON.stringify(read.hidden) === JSON.stringify(expected.hidden) && JSON.stringify(read.readOnly) === JSON.stringify(expected.readOnly))) &&
+		(!read.shared || (expected.shared === true && read.cwd === expected.cwd && read.alone === expected.alone && JSON.stringify(read.hidden) === JSON.stringify(expected.hidden) && JSON.stringify(read.readOnly) === JSON.stringify(expected.readOnly))) &&
 		read.disk === expected.disk &&
 		read.region === expected.region &&
 		read.folder === expected.folder &&

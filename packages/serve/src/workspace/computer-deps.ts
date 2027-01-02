@@ -178,6 +178,8 @@ export function dockerVolumeOf(paths: DockerPaths): DockerComputerOptions | unde
 export type ComputerDeps = Omit<ComputerForClaimDeps, "mode" | "noExec" | "workspace" | "sealKey" | "revokeMount" | "signal">;
 
 export interface ComputerDepsOptions {
+  /** A test's seam: how far apart the looks at a shared mount are (mount-watch.ts). */
+  readonly mountLookMs?: number;
   readonly embeddedGrant?: EmbeddedGrants;
   /** The server's environment: a provider key named here wins over its saved one; AGENTRUN_DOCKER_IMAGE names Docker's
    *  image. Passed in, never read here. */
@@ -607,6 +609,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     keyOf: callingKeyOf(keyReader(store, sealKey, env), new Set(calling.flatMap((one) => one.keys.map((key) => key.name))), serverMakes),
     archilCleanup: () => ({ env }),
     ...(options.keepsUnsaved ? { keepsUnsaved: true } : {}),
+    ...(options.mountLookMs === undefined ? {} : { mountLookMs: options.mountLookMs }),
     ...(store.settings ? { askComputer: computerAskOf(store.settings, options.data) } : {}),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.

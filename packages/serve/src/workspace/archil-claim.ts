@@ -24,7 +24,8 @@ import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilPlacementEnabled, archilR
 import type { KeyEnv } from "../key-meta.js";
 import type { SealedKeys, Settings } from "../store/store.js";
 import { folderHeld, type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
-import { leaveMountRevoke, leaveMountRevokeAfter } from "./mount-revoke-left.js";
+import { leaveMountRevoke, leaveMountRevokeAfter, leaveMountRevokeWhileStands } from "./mount-revoke-left.js";
+import { standsUntil } from "./release-folder.js";
 import { stderrLog } from "./computer-intervals.js";
 import { archilAccount } from "./archil-key.js";
 import { serverFilesOn } from "../store/server-files.js";
@@ -371,6 +372,11 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
    *  end is left ending for the janitor (computer-kept.ts). A user the list never showed still ends at its ttl. */
   const revoke = async (): Promise<void> => {
     try {
+      // A computer that stands for a failed save needs its disk user for the next try. A read that fails throws: not
+      // known is never "none stands".
+      const mount = options.mount;
+      const stands = mount && (asked || inherited || live !== undefined) ? await standsUntil(options.run.store.settings, mount.runId, await options.keys.clock()) : undefined;
+      if (mount && stands !== undefined) return await leaveMountRevokeWhileStands(options.run.store.settings, mount.runId, { epoch: mount.epoch, disk: chosen.diskId, ...(regional ? { region: settings.region } : {}), until: stands });
       await removeOwn();
       owed = false;
       ownStands();

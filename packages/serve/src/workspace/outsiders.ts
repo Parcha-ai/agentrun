@@ -27,6 +27,24 @@ export function openToOutsiders(launch: Pick<RunLaunch, "trigger" | "hostScope">
   return triggers.some((row) => !INSIDE_SOURCES.has((row.source as { readonly kind?: unknown } | null)?.kind) && !isTeamWake(row));
 }
 
+/** How many times a claim reads its agent's triggers, and the pause between reads. */
+const TRIGGER_READS = 3;
+const TRIGGER_PAUSE_MS = 100;
+
+/** openToOutsiders as a claim asks it, before it starts or uses a computer for a run that has the whole disk: the turn's
+ *  computer mounts the agent's folder alone where the answer is yes, or where the triggers can't be read, each read that
+ *  fails made again first. */
+export async function reachedNow(store: { readonly triggers: Pick<Store["triggers"], "list"> }, agentId: string, launch: Pick<RunLaunch, "trigger" | "hostScope">): Promise<boolean> {
+  for (let read = 1; ; read += 1) {
+    try {
+      return openToOutsiders(launch, await store.triggers.list(agentId));
+    } catch {
+      if (read >= TRIGGER_READS) return true;
+      await new Promise((resolve) => setTimeout(resolve, TRIGGER_PAUSE_MS));
+    }
+  }
+}
+
 /** Whether run `runId` has the workspace's whole disk: its launch says so. A launch the store can't give just now is
  *  thrown, never read as a no. */
 export async function hasWholeDisk(store: Pick<Store, "runs">, runId: string): Promise<boolean> {

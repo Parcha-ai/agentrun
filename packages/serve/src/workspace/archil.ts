@@ -49,7 +49,7 @@
 // through the file API as the runner keeps it, its files and `dir/` markers, and its modes and links in sync.json beside
 // the root (syncMetaOf), and attach() with check.sync reads back a synced folder under the claim's epoch instead.
 import { posix } from "node:path";
-import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
+import { type FolderMeta, folderPathProblem, type MountSpec, type Result, type SharedDisk } from "@parcha/agentrun-computer";
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
 import { archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, EXEC_MOUNT, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, SPILL_MOUNT, spillKeys, spillName } from "./archil-exec.js";
 import { type Beside, besideStore } from "./beside.js";
@@ -144,7 +144,7 @@ export type ArchilWorkspaceOptions = {
   /** A computer's mount is this folder of the disk ("" for the whole disk), which holds the root, in place of the root
    *  alone: a run on its agent's one folder (run-places.ts), with where its files are in the computer. A copied computer
    *  holds the root alone all the same. */
-  readonly mounts?: { readonly key: string; readonly places: RunPlaces };
+  readonly mounts?: { readonly key: string; readonly places: RunPlaces; /** A computer mounts them as a shared disk, as this says, in place of the folder `key` held for it alone. */ readonly shared?: Pick<SharedDisk, "cwd" | "hidden" | "alone"> };
   /** A copied computer's copy is this folder of the disk, run `runId`'s agent's, which holds the root: its part of it and
    *  the run's own changes alone are saved (shared-copy.ts). A computer that mounts has the root alone all the same. */
   readonly copies?: { readonly key: string; readonly runId: string; readonly places: RunPlaces };
@@ -1125,6 +1125,8 @@ class ArchilWorkspace implements Workspace {
   #mount(token: string, viewToken: string): MountSpec {
     if (this.#region === undefined || this.#mountToken === undefined) throw new WorkspaceError("REFUSED", NOT_IN_A_COMPUTER);
     if (this.#view && this.#viewToken === undefined) throw new WorkspaceError("REFUSED", "the workspace view mounts with a read-only disk user of its own, and this workspace has none to mint");
+    const shared = this.#mounts?.shared;
+    if (shared) return { kind: "archil", shared: true, disk: this.#disk.id, region: this.#region, token, ...shared };
     return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.#mounts?.key ?? this.#root, token, ...(this.#view ? { view: true, viewToken } : {}) };
   }
 

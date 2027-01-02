@@ -27,6 +27,8 @@ export type SharedDisk = {
 	cwd: string;
 	hidden?: readonly string[];
 	readOnly?: readonly string[];
+	/** Only `cwd` is mounted, at the path it has under a mount of the whole disk; nothing else of the disk is there. */
+	alone?: true;
 	folder?: never;
 	view?: never;
 	viewToken?: never;
@@ -92,7 +94,7 @@ export function checkMount(mount: unknown, declared: readonly MountKind[] | unde
 				: `this provider does not take a mount of kind ${kind as string}; it takes ${takes.join(" or ")}`,
 		);
 	}
-	const fields = kind === "archil" && given.shared === true ? ["kind", "shared", "disk", "region", "token", "cwd", "hidden", "readOnly"] : FIELDS[kind as MountKind];
+	const fields = kind === "archil" && given.shared === true ? ["kind", "shared", "disk", "region", "token", "cwd", "hidden", "readOnly", "alone"] : FIELDS[kind as MountKind];
 	const extra = Object.keys(given).find((field) => !fields.includes(field) && given[field] !== undefined);
 	if (extra !== undefined) return refuse(`mount.${extra} is not a field of ${NAMES[kind as MountKind]} mount`);
 	const found = kind === "bind" ? bindRefusals(given.path) : kind === "archil" ? archilRefusals(given) : [];
@@ -121,6 +123,8 @@ function sharedProblems(mount: Record<string, unknown>): string[] {
 	const found: string[] = [];
 	for (const key of ["folder", "view", "viewToken"]) if (key in mount) found.push(`a shared disk takes no mount.${key}`);
 	if (typeof mount.cwd !== "string" || !/^agents\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(mount.cwd)) found.push("mount.cwd must be agents/<agent> for a shared disk");
+	if (mount.alone !== undefined && mount.alone !== true) found.push("mount.alone is true or absent");
+	else if (mount.alone && (mount.hidden !== undefined || mount.readOnly !== undefined)) found.push("a disk's agent folder mounted alone takes no mount.hidden or mount.readOnly");
 	const seen = new Set(["agents", "repos"]);
 	for (const field of ["readOnly", "hidden"]) {
 		const names = mount[field];
@@ -174,8 +178,8 @@ export function readBackOf(mount: MountSpec, epoch?: number): MountReadBack {
 	if (mount.kind === "sync") return problem === undefined ? { kind: "sync", epoch: epoch as number } : { other: `a synced folder with no epoch to read it back under (${problem})` };
 	if (mount.shared) {
 		if (problem !== undefined) return { other: `a shared Archil disk with no epoch (${problem})` };
-		const { kind, disk, region, cwd, hidden, readOnly } = mount;
-		return { kind, shared: true, disk, region, cwd, ...(hidden && { hidden }), ...(readOnly && { readOnly }), exclusive: false, epoch: epoch as number };
+		const { kind, disk, region, cwd, hidden, readOnly, alone } = mount;
+		return { kind, shared: true, disk, region, cwd, ...(hidden && { hidden }), ...(readOnly && { readOnly }), ...(alone && { alone }), exclusive: false, epoch: epoch as number };
 	}
 	if (problem !== undefined) return { other: `an Archil mount of ${mount.disk}:/${mount.folder} with no epoch to read it back under (${problem})` };
 	return { kind: "archil", disk: mount.disk, region: mount.region, folder: mount.folder, exclusive: true, epoch: epoch as number, ...(mount.view === true ? { view: true } : {}) };

@@ -572,6 +572,8 @@ export interface RunView {
   modelLogin?: HostLoginProvider;
   /** It works on a computer that exists already, which its launch names (RunCreate `computer`). */
   existingComputer?: true;
+  /** Its launch has the workspace's whole disk (run.oneFileSystem "workspace"). */
+  wholeDisk?: true;
   /** Imported history (`agentrun-serve import`): the source it ran in; absent for a run started here. */
   imported?: { source: string; session: string };
   kind: RevisionKind;
@@ -856,6 +858,8 @@ export interface RunMoment {
   readonly modelLogin?: HostLoginProvider;
   /** It works on a computer that exists already (run.existingComputer): waits for the same. */
   readonly existingComputer?: true;
+  /** It has the workspace's whole disk: its turns wait for runners that mount it. */
+  readonly wholeDisk?: true;
   /** This run can open a turn on command exit even with scheduled wakes off. */
   readonly commandSeconds?: number;
   /** Where an imported run came from (run.imported?.source); absent for a run started here. An imported run takes no act. */
@@ -979,6 +983,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     harness: run.harness,
     ...(run.modelLogin ? { modelLogin: run.modelLogin } : {}),
     ...(run.existingComputer ? { existingComputer: true as const } : {}),
+    ...(run.wholeDisk ? { wholeDisk: true as const } : {}),
     ...(run.imported ? { importedSource: run.imported.source } : {}),
     cancelled: run.cancel,
     terminal,

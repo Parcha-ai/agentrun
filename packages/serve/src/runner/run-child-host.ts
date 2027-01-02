@@ -90,6 +90,7 @@ import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-wo
 import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { mountsOf, placesBy, placesIn, type RunPlaces } from "../workspace/run-places.js";
+import { reachedNow } from "../workspace/outsiders.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
@@ -1390,6 +1391,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   /** What the agent calls its run's own folder, where it starts in another: once a computer mounts both. */
   let filesAt: string | undefined;
   let runPlaces: RunPlaces | undefined;
+  /** The claim's computer mounts the disk itself, and what of it (run-workspace.ts RunWorkspace.wholeDisk). */
+  let wholeDisk: "whole" | "alone" | undefined;
   const runWorkspace = async (): Promise<Workspace> => {
     const made = await archilOf();
     if (!opened) {
@@ -1399,10 +1402,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         const began = stepNow();
         const ws = await (made === undefined
           ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log, ...oneFolder })
-          : openRunWorkspace({ mode: 2, ...oneFolder, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, firstWrite }));
+          : openRunWorkspace({ mode: 2, ...oneFolder, ...(launch.oneFileSystem === "workspace" ? { alone: () => reachedNow(deps.store, run.agentId, launch) } : {}), agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, firstWrite }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
         rootMade = ws.rootMade === true;
         folderFound = ws.folderFound === true;
+        wholeDisk = ws.wholeDisk;
         return ws;
       });
       releases.push(() => at.end());
@@ -2024,6 +2028,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           // Read off the launch here, never the process's ask.
           ...(agentless ? { noFolder: true as const } : {}),
           ...(folderFound ? { folderFound: true as const } : {}),
+          ...(wholeDisk ? { wholeDisk } : {}),
         } as never,
       );
       // The second computers stay the runner's: the run's process is handed the claim's own computer without them.
