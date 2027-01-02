@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, Iterator, List, NoReturn, Optional, Tupl
 
 from ._errors import AgentRunError, AgentRunRefused, AgentRunTimeout, AgentRunUnreachable, AgentRunUsage
 from ._generated import Run, TimelinePage
-from ._http import CHUNK, MAX_RETRY_AFTER, Exchange, Late, Response, StreamedResponse, backoff, parse_json, pause, segment_of
+from ._http import CHUNK, MAX_RETRY_AFTER, Exchange, Late, Response, RestartWindow, StreamedResponse, backoff, parse_json, pause, segment_of
 
 Send = Callable[[Exchange], Response]
 
@@ -190,6 +190,7 @@ def _follow(send: Send, base_url: str, path: str, last: Optional[str], idle: flo
     retry = 0.0
     reached = False
     tries = 0
+    restart = RestartWindow()
     while True:
         progress = False
         reconnect = False
@@ -203,12 +204,15 @@ def _follow(send: Send, base_url: str, path: str, last: Optional[str], idle: flo
                 # The try's timeout is the idle one: a server silent that long before its head is gone too.
                 response = send(Exchange("GET", path, TIMELINE, retryable=False, streamed=True, timeout=idle, headers=headers))
                 reached = True
+                restart = RestartWindow()
             except AgentRunRefused as error:
                 # A server that never answered is unreachable now; once it has, a dropped connection, silence or a
                 # gateway's 502, 503 or 504 reconnects. Every other refusal is the call's outcome.
                 if error.status not in (502, 503, 504):
                     raise
                 reached = True
+                if restart.retry(error, floor=retry):
+                    continue
                 cause = f"http_{error.status}"
                 floor = min(error.retry_after or 0.0, MAX_RETRY_AFTER)
             except AgentRunUnreachable as error:

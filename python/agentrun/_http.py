@@ -21,14 +21,14 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Iterator, List, Mapping, Optional, Sequence, Tuple, Type, Union, cast
 from urllib.parse import quote
 
-from ._errors import AgentRunUnreachable, AgentRunUsage
+from ._errors import AgentRunRefused, AgentRunUnreachable, AgentRunUsage
 
 # A header value http.client sends as it is: no line break or other control character, nothing outside Latin-1.
 BAD_HEADER = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]|[^\x00-\xff]")
 BACKOFF = 0.5
 MAX_BACKOFF = 30.0
 MAX_RETRY_AFTER = 60.0
-"""The longest Retry-After waited out, in seconds: past it a GET is not tried again (the call fails rather than hang),
+"""Outside a restart, the longest Retry-After waited out, in seconds: past it a GET is not tried again,
 and a stream's reconnect waits this long."""
 # What encodeURIComponent leaves as it is.
 URI_COMPONENT_SAFE = "-_.!~*'()"
@@ -106,6 +106,34 @@ def backoff(tries: int, floor: float = 0.0) -> float:
 def pause(seconds: float) -> None:
     if seconds > 0:
         time.sleep(seconds)
+
+
+@dataclass
+class RestartWindow:
+    """One request or stream interruption. Match packages/client/src/restart-policy.ts, in seconds."""
+
+    end: Optional[float] = None
+    delay: float = 0.5
+
+    def retry(self, error: AgentRunRefused, *, deadline: float = math.inf, floor: float = 0.0) -> bool:
+        """Wait for an explicit restart, preserving its last 503 if the next try would be too late."""
+        details = error.error.get("details") if error.error else None
+        if error.status != 503 or not isinstance(details, dict) or cast(Mapping[str, object], details).get("reason") != "server_unavailable":
+            return False
+        now = time.monotonic()
+        if self.end is None:
+            self.end = now + 120
+        wait = max(self.delay, error.retry_after or 0.0, floor)
+        if now + wait > self.end:
+            raise error
+        pause(min(wait, deadline - now))
+        now = time.monotonic()
+        if now >= deadline:
+            raise Late()
+        if now > self.end:  # The process may have been suspended during the wait.
+            raise error
+        self.delay = min(5.0, self.delay * 2)
+        return True
 
 
 def retry_after_of(headers: Message) -> float:
