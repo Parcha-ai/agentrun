@@ -2175,7 +2175,8 @@ for (const [when, gone] of [["before a part is gone", ".1"], ["between its parts
 for (const written of ["before", "after"]) {
   test(`with server files, a record's identity after the switch counts when its entry went into a part ${written} the switch`, async (t) => {
     await serverStoreOnTarget();
-    const { src, dest, put, send, reserve, to, store } = await folders(t, "recipient");
+    const env = await folders(t, "recipient");
+    const { src, dest, put, send, reserve, to, store } = env;
     await reserve();
     const sync = "home.sync.json";
     const later = JSON.stringify({ links: { go: "later" } });
@@ -2184,7 +2185,7 @@ for (const written of ["before", "after"]) {
       put(src, "home/" + name, name);
       assert.equal((await send({})).body.same, true);
     };
-    const take = async () => assert.ok((await takeServerFiles(store, volumeDisk(to.root, to.id), 30_000)).done);
+    const take = () => takeRecords(env);
     put(src, sync, record);
     assert.equal((await send({})).body.same, true);
     if (written === "before") {
@@ -2200,14 +2201,246 @@ for (const written of ["before", "after"]) {
     assert.equal(current.value.parts, 1);
     assert.ok(!Object.hasOwn(current.value.held, shortHash(sync)));
     assert.ok(Object.hasOwn(part.value.held, shortHash(sync)));
+    assert.equal(readFileSync(join(serverFolder(to, "recipient"), sync), "utf8"), record);
     put(src, sync, later);
     const page = await send({});
     assert.equal(page.body.refused.count, 0, page.text);
     assert.equal(page.body.same, true);
     assert.equal(readFileSync(join(serverFolder(to, "recipient"), sync), "utf8"), later);
-    assert.equal(readFileSync(join(dest, sync), "utf8"), record);
+    assert.equal(existsSync(join(dest, sync)), false);
   });
 }
+
+/** One page that installs `file` and runs out of time reading it back: the record keeps both contents. */
+async function unconfirmed(env, file, request = {}) {
+  env.to.beforeRun = (command) => command.replace("import base64,", `import os
+rename, open_file, done = os.replace, os.open, []
+def renamed(a, b):
+    rename(a, b)
+    done.append(b)
+def timed_read(path, *a, **kw):
+    if done and done[-1].endswith("/${file}") and path.endswith("/${file}"):
+        raise TimeoutError()
+    return open_file(path, *a, **kw)
+os.replace, os.open = renamed, timed_read
+import base64,`);
+  const page = await env.send(request);
+  env.to.beforeRun = undefined;
+  assert.equal(page.status, 200, page.text);
+  assert.equal(page.body.same && page.body.done, false);
+  assert.ok(Array.isArray((await moveRows(env.store))[0].value.held[shortHash(file)]));
+}
+
+/** The destination's server files taken, its agent on record, and something copied. */
+async function takeRecords({ store, to }) {
+  await store.agents.create({ id: "recipient", name: "Old", workspace: W1 },
+    { id: `rev-${randomUUID()}`, kind: "agentic", body: { version: 1, name: "Old", instructions: "Answer.", skills: [], tools: [] } });
+  const taken = await takeServerFiles(store, volumeDisk(to.root, to.id), 30_000);
+  assert.ok(taken.done && taken.copied > 0, JSON.stringify(taken));
+}
+
+for (const where of ["in the current row", "in a full part"]) {
+  test(`a content put back at the destination is refused once a page has found the newer one there, the entry ${where}`, async (t) => {
+    const env = await movedInParts(t);
+    const { src, dest, put, send, store } = env;
+    const file = "home/a";
+    put(src, file, "second");
+    await unconfirmed(env, file);
+    if (where === "in a full part") {
+      // A page of the workspace leaves home's entries unread.
+      await padRecord(store);
+      put(src, "workspace/w", "w");
+      assert.equal((await send({ part: "workspace" })).body.same, true);
+      assert.equal((await moveRows(store))[0].value.parts, 1);
+    }
+    const before = await moveRows(store);
+    assert.equal((await send({ dry: true })).body.same, true);
+    assert.deepEqual(await moveRows(store), before);
+    const equal = await send({});
+    assert.equal(equal.body.same, true, equal.text);
+    assert.equal(equal.body.written, 0);
+    put(dest, file, "first");
+    put(src, file, "third");
+    const page = await send({});
+    assert.deepEqual(page.body.refused, { count: 1, paths: [JSON.stringify(file)] }, page.text);
+    assert.equal(page.body.written, 0);
+    assert.equal(readFileSync(join(dest, file), "utf8"), "first");
+    const [current, part] = await moveRows(store);
+    assert.equal(typeof current.value.held[shortHash(file)], "string");
+    if (where === "in a full part") assert.ok(Array.isArray(part.value.held[shortHash(file)]));
+  });
+}
+
+for (const old of ["in the row that goes into the part", "in an older part"]) {
+  test(`a page that only narrows and finds the current row over its size puts the row into a part, and its entry decides over the one ${old}`, async (t) => {
+    const env = await movedInParts(t);
+    const { src, dest, put, send, store } = env;
+    const file = "home/a";
+    put(src, file, "second");
+    await unconfirmed(env, file);
+    const older = old === "in an older part";
+    if (older) {
+      await padRecord(store);
+      put(src, "workspace/w", "w");
+      assert.equal((await send({ part: "workspace" })).body.same, true);
+      // The narrowed entry is what takes this row over.
+      await padRecord(store, journalLimit - 10);
+    } else await padRecord(store, journalLimit + 100);
+    const equal = await send({});
+    assert.equal(equal.body.same, true, equal.text);
+    assert.equal(equal.body.written, 0);
+    const [current, first] = await moveRows(store);
+    assert.equal(current.value.parts, older ? 2 : 1);
+    assert.deepEqual(Object.keys(current.value.held), [shortHash(file)]);
+    assert.equal(typeof current.value.held[shortHash(file)], "string");
+    assert.ok(Array.isArray(first.value.held[shortHash(file)]));
+    put(dest, file, "first");
+    put(src, file, "third");
+    const page = await send({});
+    assert.deepEqual(page.body.refused, { count: 1, paths: [JSON.stringify(file)] }, page.text);
+    assert.equal(readFileSync(join(dest, file), "utf8"), "first");
+  });
+}
+
+test("with every part in use and a full current row, a page that only narrows answers import_move_full and writes nothing, and a page with nothing to install and nothing new to note is not refused", async (t) => {
+  const env = await movedInParts(t);
+  const { src, dest, put, send, store } = env;
+  put(src, "workspace/w", "w");
+  assert.equal((await send({ part: "workspace" })).body.written, 1);
+  put(src, "home/a", "second");
+  await unconfirmed(env, "home/a");
+  const [{ key, value }] = await moveRows(store);
+  await store.settings.put(key, { ...value, parts: journalParts });
+  await padRecord(store, journalLimit + 100);
+  const before = JSON.stringify(await moveRows(store));
+  const nothingNew = await send({ part: "workspace" });
+  assert.equal(nothingNew.status, 200, nothingNew.text);
+  assert.equal(nothingNew.body.same, true);
+  assert.equal((await send({ dry: true })).status, 200);
+  const narrows = await send({});
+  assert.equal(narrows.status, 412, narrows.text);
+  assert.equal(narrows.body.error.details.reason, "import_move_full");
+  assert.ok(JSON.stringify(await moveRows(store)) === before);
+  assert.equal(readFileSync(join(dest, "home/a"), "utf8"), "second");
+});
+
+test("a page that installs nothing and changes only what the record says for after a switch writes that down", async (t) => {
+  await serverStoreOnTarget();
+  const env = await folders(t, "recipient");
+  const { src, dest, put, send, reserve, to, store } = env;
+  await reserve();
+  const sync = "home.sync.json";
+  const later = JSON.stringify({ links: { go: "later" } });
+  put(src, sync, record);
+  assert.equal((await send({})).body.same, true);
+  // A record with no entries for after a switch, as an earlier version left it.
+  const [{ key, value }] = await moveRows(store);
+  const { afterSwitch, ...without } = value;
+  assert.ok(afterSwitch);
+  await store.settings.put(key, without);
+  const equal = await send({});
+  assert.equal(equal.body.same, true, equal.text);
+  assert.equal(equal.body.written, 0);
+  assert.deepEqual((await moveRows(store))[0].value, value);
+  await takeRecords(env);
+  put(src, sync, later);
+  const page = await send({});
+  assert.equal(page.body.refused.count, 0, page.text);
+  assert.equal(readFileSync(join(serverFolder(to, "recipient"), sync), "utf8"), later);
+  assert.equal(existsSync(join(dest, sync)), false);
+});
+
+test("a folder's sync record: after a page that installs nothing has found the newer content, only that one counts once the disk switches", async (t) => {
+  await serverStoreOnTarget();
+  const env = await folders(t, "recipient");
+  const { src, put, send, reserve, to, store } = env;
+  await reserve();
+  const sync = "home.sync.json";
+  const [first, second, third] = ["first", "second", "third"].map((go) => JSON.stringify({ links: { go } }));
+  put(src, sync, first);
+  assert.equal((await send({})).body.same, true);
+  put(src, sync, second);
+  await unconfirmed(env, sync);
+  const equal = await send({});
+  assert.equal(equal.body.same, true, equal.text);
+  await takeRecords(env);
+  const server = serverFolder(to, "recipient");
+  assert.equal(readFileSync(join(server, sync), "utf8"), second);
+  put(server, sync, first);
+  put(src, sync, third);
+  const edited = await send({});
+  assert.deepEqual(edited.body.refused, { count: 1, paths: [JSON.stringify(sync)] }, edited.text);
+  assert.equal(readFileSync(join(server, sync), "utf8"), first);
+  put(server, sync, second);
+  const counted = await send({});
+  assert.equal(counted.body.refused.count, 0, counted.text);
+  assert.equal(readFileSync(join(server, sync), "utf8"), third);
+});
+
+for (const switches of ["never", "before the first page", "between the unconfirmed write and the equal page", "between the equal page and the edit"]) {
+  test(`a run's sync record put back after a page has found the newer content is refused, the disk switching ${switches}`, async (t) => {
+    await serverStoreOnTarget();
+    const env = await folders(t, "recipient");
+    const { src, dest, put, send, reserve, run, to, store } = env;
+    await reserve();
+    const sync = `runs/${run}/sync.json`;
+    const request = { part: "run", run_id: run };
+    const [first, second, third] = [0o755, 0o700, 0o750].map((tool) => JSON.stringify({ modes: { tool } }));
+    let root = dest;
+    const take = async () => {
+      await takeRecords(env);
+      root = serverFolder(to, "recipient");
+    };
+    if (switches === "before the first page") {
+      await switched(store, to.id);
+      root = serverFolder(to, "recipient");
+    }
+    put(src, sync, first);
+    assert.equal((await send(request)).body.same, true);
+    put(src, sync, second);
+    await unconfirmed(env, sync, request);
+    if (switches === "between the unconfirmed write and the equal page") await take();
+    const before = await moveRows(store);
+    assert.equal((await send({ ...request, dry: true })).status, 200);
+    assert.deepEqual(await moveRows(store), before);
+    const equal = await send(request);
+    assert.equal(equal.body.same, true, equal.text);
+    if (switches === "between the equal page and the edit") await take();
+    assert.equal(readFileSync(join(root, sync), "utf8"), second);
+    put(root, sync, first);
+    put(src, sync, third);
+    const page = await send(request);
+    assert.deepEqual(page.body.refused, { count: 1, paths: [JSON.stringify(sync)] }, page.text);
+    assert.equal(readFileSync(join(root, sync), "utf8"), first);
+  });
+}
+
+test("a page with nothing new writes no row, also on a switched disk once its first page there has written the entries kept for after the switch", async (t) => {
+  await serverStoreOnTarget();
+  const env = await folders(t, "recipient");
+  const { src, put, send, reserve, store } = env;
+  await reserve();
+  put(src, "home.sync.json", record);
+  assert.equal((await send({})).body.same, true);
+  put(src, "workspace/w", "w");
+  const workspace = async (options) => {
+    const page = await send({ part: "workspace", ...options });
+    assert.equal(page.status, 200, page.text);
+    assert.equal(page.body.same, true);
+    return page.body;
+  };
+  assert.equal((await workspace()).written, 1);
+  await takeRecords(env);
+  const [{ value }] = await moveRows(store);
+  assert.equal((await workspace()).written, 0);
+  const written = await moveRows(store);
+  const entry = shortHash("home.sync.json");
+  assert.equal(written[0].value.held[entry], value.afterSwitch[entry]);
+  assert.equal(written[0].value.afterSwitch, undefined);
+  assert.equal((await workspace()).written, 0);
+  await workspace({ dry: true });
+  assert.deepEqual(await moveRows(store), written);
+});
 
 const OWN = "dsk-00000000000000e1";
 const automatic = { from_disk: undefined, part: undefined };

@@ -473,8 +473,12 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   const run = /^runs\/([^/]+)\/work$/.exec(job.part)?.[1];
   const trackSwitch = !switched && (allow[sync] !== undefined || Object.keys(afterSwitch).length > 0);
   let pending: Journal = { held: { ...previous?.held, ...added }, ...(parts ? { parts } : {}), pending: allow, cleanup: read.cleanup, ...(trackSwitch ? { afterSwitch } : {}) };
-  // With nothing to install and nothing interrupted on record, the page leaves the record as it is.
-  const saves = Object.keys(allow).length > 0 || previous?.pending !== undefined || cleanup.size > 0;
+  // A page writes the record when it installs something, has an interrupted page to finish or has something new to
+  // note. With no page pending, every part in use and the current row full, a page that would write it is refused, also
+  // one that installs nothing and only narrows; a page with nothing to install and nothing new to note is not.
+  const noted = Object.keys(added).length > 0 ||
+    Object.entries(afterSwitch).some(([pathHash, entry]) => String(previous?.afterSwitch?.[pathHash]) !== String(entry));
+  const saves = Object.keys(allow).length > 0 || previous?.pending !== undefined || cleanup.size > 0 || noted;
   const rolls = saves && previous?.pending === undefined && Object.keys(previous?.held ?? {}).length > 0 &&
     Buffer.byteLength(JSON.stringify(pending)) > ROW_MAX;
   let copying;
