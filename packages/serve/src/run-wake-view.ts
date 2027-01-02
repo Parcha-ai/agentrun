@@ -3,6 +3,8 @@
 // with no news, or its agent was archived while it slept; and `wake_held`: its turn was interrupted or broke off, and
 // no wake of its own opens it until a person writes. All read from the triggers at each
 // answer, never kept with the run's view or its listing: a wake is set, removed or spent with no change of the run.
+import { dueWakes, opensTurn, runOf, stands, toCome } from "./run-wake-standing.js";
+export { stands } from "./run-wake-standing.js";
 import { originOf } from "./timeline/index.js";
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
@@ -47,9 +49,6 @@ const brokeOff = ({ status, pending }: Pick<Shown, "status" | "pending">): boole
   status === "input_required" && (pending as { broke_off?: unknown } | null | undefined)?.broke_off === true;
 /** Whether a wake of `run`'s own that doesn't open it is held back: its turn was interrupted, or broke off. */
 export const holdsWakes = (run: Pick<Shown, "status" | "pending">): boolean => interrupted(run) || brokeOff(run);
-/** Whether the wake `row` has a time or an event to come, or one that came and is not told yet (`due`). */
-export const stands = (row: TriggerRow, due: boolean): boolean => row.disabled === null && (due || (row.enabled && lastOf(wakeOf(row.target)!) > Date.now()));
-const runOf = (row: TriggerRow) => (row.target as { run_id: string }).run_id;
 const over = new Set<unknown>(["completed", "failed", "input_required"]);
 /** `wake` and `wake_missed` of each of `runs` that is completed and has them, by run id (`wake_missed` of one whose turn
  *  broke off too). Of an archived run, only the wake
@@ -71,12 +70,6 @@ export async function runWakesOf(store: WakesRead, runs: readonly Json[], cut: (
   }));
   if (wakes.length === 0) return new Map();
   return shownWakes(store, wakes.filter((row) => !itself.has(runOf(row))), runs, await dueWakes(store), cut, hooked);
-}
-
-// Still to come too: one a launch hook's host took and has not brought to the run yet.
-async function dueWakes(store: Pick<Store, "triggers">) {
-  const [pending, atHost] = await Promise.all([store.triggers.pending(), store.triggers.wakesAtHost()]);
-  return [...pending.filter((firing) => firing.status === "due"), ...atHost];
 }
 
 /** Group the wakes once across all batches of a needs_person page. Check each run independently so an
@@ -111,7 +104,7 @@ async function shownWakes(store: WakesRead, wakes: TriggerRow[], runs: readonly 
   // One held for its person is not its host's to say, whatever stop its host sent since.
   const hostStopped = new Set<string>();
   await Promise.all(waits.map(async (id) => void ((await store.triggers.hostSays(id)) && ((await store.triggers.heldBack(id)) ? hostStopped : completed).add(id))));
-  const open = await Promise.all(wakes.map(async (row) => completed.has(runOf(row)) || (comes(row) && await store.triggers.opensEnd(row.id, runOf(row)))));
+  const open = await Promise.all(wakes.map(async (row) => completed.has(runOf(row)) || opensTurn(store, row, comes)));
   const rows = wakes.filter((_, i) => open[i]);
   const cutShort = new Set(runs.filter(holdsWakes).map((run) => String(run.run_id)));
   const waiting = new Set(due.map((firing) => firing.triggerId));
@@ -169,11 +162,6 @@ const elsewhere = ({ status, reason }: FiringRow): boolean =>
 /** The ended wakes of a run whose firings are read for the one it missed, the newest to end: as many as
  *  a run keeps once it sets another. */
 const ENDED_READ = WAKES_SPENT_KEPT;
-/** Whether a wake is still to come, those that came due and are not told yet (`waiting`) among them. */
-function toCome(waiting: readonly FiringRow[]): (row: TriggerRow) => boolean {
-  const due = new Set(waiting.map((firing) => firing.triggerId));
-  return (row) => row.disabled === null && (row.enabled || due.has(row.id));
-}
 /** Of the wakes `rows`, each one still to come and each run's newest ended ones: a run keeps every wake ever put to rest. */
 function worthReading(rows: readonly TriggerRow[], waiting: readonly FiringRow[]): TriggerRow[] {
   const comes = toCome(waiting);

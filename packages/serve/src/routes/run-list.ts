@@ -16,7 +16,7 @@ import { ID } from "../validate.js";
 import type { RunCut } from "../run-cut.js";
 import { workingSpend } from "../working-spend.js";
 import { teamsOf } from "../run-team-view.js";
-import { runWakesOf } from "../run-wake-view.js";
+import { interrupted, runWakesOf } from "../run-wake-view.js";
 
 /** GET /runs' `source`, once: a source's name (claude-code, codex, ...) keeps the runs imported from it, `live` the runs not imported. */
 function sourceParam(url: URL): string | undefined {
@@ -304,7 +304,11 @@ export function runListRoutes({
     const vd = viewDepsFor(origin);
     const page = pageCut(serverSecrets(), vd.passingSecrets?.());
     const shown = new Map<string, KeptListing | undefined>();
-    const saysOf = (listing: KeptListing | null | undefined) => JSON.stringify([listing?.item.status, (listing?.item.pending as { kind?: unknown } | null | undefined)?.kind]);
+    const saysOf = (listing: KeptListing | null | undefined) => {
+      const item = listing?.item;
+      const pending = item?.pending as { kind?: unknown; pause?: unknown } | null | undefined;
+      return JSON.stringify([item?.status, pending?.kind, pending?.pause, item && interrupted(item)]);
+    };
     let began: number | undefined;
     let standing: Awaited<ReturnType<typeof store.runs.standing>>;
     for (let moved = true; moved; ) {

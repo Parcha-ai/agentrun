@@ -71952,7 +71952,7 @@
               "waiting": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "How many wait for something else of a person's: an approval, a higher cap, a hand on the browser or computer. A turn a person stopped waits for nobody and is not counted.",
+                "description": "How many runs need a person for something other than a question, such as approval, a higher cap or help with the browser or computer. Includes turns that broke off by themselves or stopped because of a model login. Excludes turns a person stopped and runs that a wake of their own opens.",
                 "readOnly": true,
                 "x-agentrun-serve": "agentstanding/1"
               },
