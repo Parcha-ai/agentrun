@@ -167,7 +167,7 @@ async function abandon<T>(client: ComputerClient, id: string, why: Result<T>): P
  * it in the daemon, when the archive ends, the loop is left, a read fails, or the signal aborts. `copiedOnly`: a tar that
  * does not come out of a downloaded copy (hosted/copied-read.ts) fails as invalid at its first read, and gives no byte.
  */
-export function pullTarStream(client: ComputerClient, path: string, options: { signal?: AbortSignal; copiedOnly?: boolean } = {}): PulledTar {
+export function pullTarStream(client: ComputerClient, path: string, options: { signal?: AbortSignal; copiedOnly?: boolean; only?: readonly string[]; skipUnreadable?: boolean } = {}): PulledTar {
 	const { signal, copiedOnly = false } = options;
 	let settle!: (result: Result<{ bytes: number }>) => void;
 	const done = new Promise<Result<{ bytes: number }>>((resolve) => (settle = resolve));
@@ -178,7 +178,7 @@ export function pullTarStream(client: ComputerClient, path: string, options: { s
 			settle({ ok: false, error: aborted });
 			throw thrown(aborted);
 		}
-		const begun = await client.call("tar.pull.begin", { path });
+		const begun = await client.call("tar.pull.begin", { path, ...(options.only ? { only: options.only } : {}), ...(options.skipUnreadable ? { skipUnreadable: true } : {}) });
 		if (!begun.ok) {
 			settle(begun);
 			throw thrown(begun.error);

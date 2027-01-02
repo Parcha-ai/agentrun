@@ -69,6 +69,28 @@ function fixture() {
   };
 }
 
+for (const [read, pricing] of [
+  ["no_answer", () => { throw new Error("lost"); }],
+  ["error", () => new Response("private error", { status: 403 })],
+  ["unreadable", () => Response.json(null)],
+  ["other_shape", () => Response.json({})],
+  ["not_listed", () => Response.json({ prices: [] })],
+  ["zero", () => Response.json({ prices: [{ endpoint_id: model, unit_price: 0, currency: "USD", unit: "images" }] })],
+]) test(`gateway unpriced admission and booking with read=${read}`, async (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => lines.push(line.replace(/^at=\S+ /, "")));
+  const f = fixture();
+  const gateway = f.job.gateway;
+  delete gateway.prices;
+  gateway.estimate = false;
+  const fetch = gateway.fetch;
+  gateway.fetch = (url, init) => new URL(url).pathname === "/fal-pricing" ? pricing() : fetch(url, init);
+  assert.equal((await f.claim()).state, "parked");
+  assert.equal(f.actions[0].holdUsd, 3);
+  assert.deepEqual(f.actions[1], { id: f.actions[0].id, usd: 0.125 });
+  assert.deepEqual(lines, [`event=fal_unpriced run=example route=gateway jobs=1 model=${model} reason=no_price_read read=${read}`]);
+});
+
 test("an endpoint can return a different queue app for live and recovered receipts", async () => {
   for (const lost of [false, true]) {
     const f = fixture();
@@ -204,7 +226,7 @@ for (const [body, stated, expected, replyKind = "intact"] of [
     if (charges.length) assert.equal(charges[0].data.usd, expected);
     if (expected > cap) assert.ok(Math.abs(charges[0].data.overHoldUsd - (expected - cap)) < 1e-12);
     assert.equal(f.events.filter((e) => e === "submit").length, 1);
-    assert.deepEqual(lines, [`event=fal_unpriced run=example route=gateway jobs=1 model=${model} reason=no_price_read`]);
+    assert.deepEqual(lines, [`event=fal_unpriced run=example route=gateway jobs=1 model=${model} reason=no_price_read read=not_listed`]);
   });
 }
 

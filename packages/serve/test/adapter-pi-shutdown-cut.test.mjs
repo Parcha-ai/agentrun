@@ -9,11 +9,14 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { journalRecords } = await import("../dist/runner/journal-reader.js");
+const { runViewOverStore } = await import("../dist/store-view.js");
 const { CUT_OFF_TEXT, cutOffTold } = await import("../dist/runner/adapters/pi.js");
 after(closeOpenSessions);
 
@@ -109,6 +112,58 @@ for (const [label, livesOn] of [["lives on past the hand-over", true], ["ended b
     hold.release();
     await until(() => steps().includes("ended"), "the command's own end");
     assert.equal(steps(), "began\nended\n", "it ran once, and the hand-over did not end it");
+  });
+}
+
+// A model request under way as its runner is told to stop is the next runner's, whatever ends it here while the run's
+// computer is being let go: its provider breaks it off as the runner begins to close, before its answer, right after the
+// answer's first event, or once its first words have come through. The release is held for three seconds.
+const HALF = "half of an answer";
+const sse = (events) => new TextEncoder().encode(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+const BEGUN = [{ type: "message_start", message: { id: "msg_cut", type: "message", role: "assistant", model: "claude-sonnet-5-5", content: [], stop_reason: null, usage: { input_tokens: 100, output_tokens: 1 } } }];
+const WORDS = [...BEGUN, { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: HALF } }];
+for (const [moment, came, breaks] of [["before its answer"], ["in its answer", BEGUN, () => Promise.resolve()], ["after its first words", WORDS, () => new Promise((resolve) => setTimeout(resolve, 200))]]) {
+  test(`pi: a model request that breaks off ${moment} as its runner closes is asked by the next runner, and the run ends with its answer`, { timeout: 60_000 }, async (t) => {
+    const opened = await stores({ runners: 2 });
+    await queue(opened.server, RUN);
+    const script = [{ call: "work" }, { say: "done" }];
+    const tools = { work: { name: "work", replaySafe: false, ask: false, run: async () => "worked" } };
+    const requests = [];
+    const answers = scriptedOrigin(script, requests);
+    let first, closing;
+    const spec = piAdapterSpec({ script, tools, hooks: quiet }, {
+      fetch: async (...request) => {
+        if (requests.length !== 1 || closing) return await answers(...request);
+        closing = first.close();
+        if (!came) throw new TypeError("terminated");
+        const body = new ReadableStream({ start: (stream) => (stream.enqueue(sse(came)), void breaks().then(() => stream.error(new TypeError("terminated")))) });
+        return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    const createLoop = createAdapterLoop(async (claim, run) => {
+      const beforeRelease = [async () => void (claim.epoch === 1 && (await new Promise((resolve) => setTimeout(resolve, 3_000))))];
+      return { ...(await spec(claim, run)), lifecycle: { beforeRelease } };
+    });
+    first = startRunner({ store: opened.runners[0], createLoop, name: "runner-a", ...TIMING });
+    t.after(() => first.close().catch(() => {}));
+    await until(() => closing !== undefined, "the second request under way");
+    await closing;
+    assert.equal(requests.length, 1, "no request reached the model after the stop");
+    const second = startRunner({ store: opened.runners[1], createLoop, name: "runner-b", ...TIMING });
+    t.after(() => second.close().catch(() => {}));
+    const row = await until(async () => {
+      const now = await opened.server.runs.get(RUN);
+      return ["ended", "failed"].includes(now.state) && now;
+    }, "the run's end", 15_000);
+    assert.equal(row.state, "ended", row.summary);
+    assert.equal(requests.length, 2, "the next runner asked it, once");
+    const { view } = await runViewOverStore(opened.server, RUN, { origin: "", serverSecrets: () => [], sealKey: undefined });
+    assert.equal(view.result.final_answer, "done");
+    assert.ok(!JSON.stringify(requests[1]).includes(HALF), "what had come of it is no answer in the next request");
+    const records = await journalRecords(opened.server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+    const said = records.entries.flatMap((entry) => entry.model ?? []).filter((message) => message.role === "assistant");
+    assert.deepEqual(said.filter((message) => JSON.stringify(message.content).includes(HALF)).map((message) => message.stopReason), came === WORDS ? ["aborted"] : [], "nor one on the run's record");
+    assert.equal(said.filter((message) => JSON.stringify(message.content).includes('"done"')).length, 1, "the answer stands once");
   });
 }
 

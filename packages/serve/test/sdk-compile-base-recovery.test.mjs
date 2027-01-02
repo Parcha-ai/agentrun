@@ -4,13 +4,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { serve, client } from "./support.mjs";
-import { readmeOf } from "./learned-workflow-seed-support.mjs";
+import { sdkWriter, readmeOf } from "./learned-workflow-seed-support.mjs";
 import { createSdkLoop } from "../dist/runner/sdk-loop.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { reflectRequestId } from "../dist/runner/end-of-run.js";
 import { learningCommit } from "../dist/learn/commit.js";
 import { learningOf, readAt } from "../dist/learn/rows.js";
-import { recordPromotion } from "../dist/learn/promote.js";
+import { promotionsOf, recordPromotion } from "../dist/learn/promote.js";
 import { workflowDigest } from "../dist/runner/workflow-first.js";
 import { seedOf } from "../dist/learning.js";
 const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -31,7 +31,7 @@ const compiled = flow("revised-status");
 const answer = '````workflow release-status\n---\ndescription: ' + description + '\nexample: {"content":"Report release readiness."}\n---\n' + JSON.stringify(compiled) + '\n````';
 
 /** The compiler's provider: each prompt it is sent pushed on `requests`; `onAsk()` awaited before it answers. */
-function compiler(requests, onAsk = async () => {}) {
+function compiler(requests, onAsk = async () => {}, draft = () => answer) {
   return {
     provider: { api: "anthropic-messages", origin: "https://scripted-compile-base.invalid", credential: () => "scripted-provider-credential" },
     model: "scripted-compile-base", price: () => 0.05,
@@ -40,7 +40,7 @@ function compiler(requests, onAsk = async () => {}) {
       const prompt = body.messages.map(message => typeof message.content === "string" ? message.content : message.content.map(part => part.text ?? "").join("\n")).join("\n");
       requests.push(prompt);
       await onAsk();
-      const text = prompt.startsWith("One more turn:") ? answer : "No notes.";
+      const text = prompt.startsWith("One more turn:") ? draft() : "No notes.";
       const events = [
         { type: "message_start", message: { id: "compiler", type: "message", role: "assistant", model: "scripted-compile-base", content: [], stop_reason: null, usage: { input_tokens: 20, output_tokens: 0 } } },
         { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
@@ -61,6 +61,7 @@ for (const runtime of ["claude-agent-sdk", "codex-sdk"]) for (const moved of [fa
       id, name: id, instructions: description, sdk: { runtime }, learning: true, tools: [], output_schema: tool.output_schema,
     } })).status, 201);
     const land = async label => {
+      await sdkWriter(s.store, `fixture-${label}`);
       const merged = await learningCommit(learningOf(s.store, id), {
         runId: `fixture-${label}`, reason: `Keep ${label}`,
         files: [
@@ -144,4 +145,42 @@ for (const runtime of ["claude-agent-sdk", "codex-sdk"]) for (const moved of [fa
       assert.deepEqual(JSON.parse(read.text("workflows/release-status/workflow.json")), compiled, "main holds the compiled revision");
     }
   });
+}
+
+// A full window of native turns puts the previous writer outside the compile traces.
+async function connected(t) {
+  const s = await serve(t, { runner: false }), id = "sdk-revise", runtime = "codex-sdk";
+  assert.equal((await s.api("POST", "/agents", { definition: {
+    id, name: id, instructions: description, sdk: { runtime }, learning: { compile_after: 6 }, tools: [], output_schema: tool.output_schema,
+  } })).status, 201);
+  const runs = [], requests = [], pins = [];
+  const inbox = run => s.store.settings.get(`sdk-run:${run}`);
+  const route = compiler(requests, async () => pins.push((await inbox(runs.at(-1))).compile_sources),
+    () => answer.replace("revised-status", `status-${requests.length}`).replace(description, `${description} Revision ${requests.length}.`));
+  const start = async () => {
+    const next = await s.api("POST", `/agents/${id}/sdk-runs`, { runtime, input: `Report release ${runs.length}.`, instructions: description, workflow_tools: [tool] }, { "Idempotency-Key": `turn-${runs.length}` });
+    assert.equal(next.status, 201, JSON.stringify(next.body));
+    runs.push(next.body.run_id);
+    return next.body;
+  };
+  const turn = async (name = "web_fetch", beforeClaim) => {
+    const receipt = await start(), run = receipt.run_id, check = receipt.learning.check;
+    const send = client(s.baseUrl, receipt.token);
+    const events = [{ type: "tool", name, id: "native", status: "started", input: {} },
+      { type: "tool", name, id: "native", status: "completed", output: {} }];
+    if (check) events.push({ type: "workflow_check", id: check.id, digest: check.digest, outcome: "answered", answer: '{"ready":false}' });
+    assert.equal((await send("POST", `/sdk-runs/${run}/events`, { sequence: 1, events })).status, 200);
+    assert.equal((await send("POST", `/sdk-runs/${run}/complete`, { status: "completed", answer: '{"ready":true}' })).status, 200);
+    await beforeClaim?.();
+    const claim = await s.store.claim(run, "sdk-revise", { leaseMs: 60_000 });
+    const loop = createSdkLoop((await s.store.runs.launch(run)).body, { store: s.store, data: s.data, env: {}, sealKey: Buffer.alloc(32, 7) }, async () => route)({
+      redact: heldRedactor(text => text), journal: () => s.store.journal(claim), flush: () => s.store.flush(), signal: new AbortController().signal,
+    });
+    assert.equal((await loop.start(claim)).state, "ended");
+    return check;
+  };
+  const window = async () => { for (let i = 0; i < 6; i++) await turn(); };
+  await window();
+  assert.equal(requests.length, 1);
+  return { ...s, start, runs, turn, window, requests, pins, inbox, latest: async () => (await promotionsOf(s.store.learning, id)).at(-1) };
 }

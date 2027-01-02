@@ -1037,6 +1037,11 @@
           "type": "number",
           "title": "mtimeMs"
         },
+        "ctimeMs": {
+          "description": "Inode change time, including fractional milliseconds where available.",
+          "type": "number",
+          "title": "ctimeMs"
+        },
         "uid": {
           "type": "number",
           "title": "uid"
@@ -1081,6 +1086,11 @@
         "mtimeMs": {
           "type": "number",
           "title": "mtimeMs"
+        },
+        "ctimeMs": {
+          "description": "Inode change time, including fractional milliseconds where available.",
+          "type": "number",
+          "title": "ctimeMs"
         },
         "uid": {
           "type": "number",
@@ -2897,6 +2907,19 @@
       "title": "TarPullBeginParams",
       "type": "object",
       "properties": {
+        "only": {
+          "description": "When nonempty, select these relative names from a directory walk.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "title": "only"
+        },
+        "skipUnreadable": {
+          "description": "During a directory walk, omit vanished or inaccessible entries before writing their headers.",
+          "type": "boolean",
+          "title": "skipUnreadable"
+        },
         "path": {
           "description": "A file (one entry, its name) or a directory (entries relative to it).",
           "type": "string",

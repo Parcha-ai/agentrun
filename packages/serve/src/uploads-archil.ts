@@ -16,7 +16,9 @@
 // - At a run's start with file_ids (placeRunFiles), before its row is written: the run's disk is resolved as its claim
 //   resolves it (workspace/run-disk.ts runDiskOf: the launch's, else its agent's, made when the agent has none), and each
 //   file is copied into the run's folder at work/inputs/<path> as a claim copies it in Mode 1 (uploads.ts
-//   copyFilesInto), PLACE_CONCURRENCY at a time across every start on the server, all within PLACE_TIMEOUT_MS. A file
+//   copyFilesInto), all within PLACE_TIMEOUT_MS. Every start on the server shares the copy slots (copySlots): at most
+//   PLACE_COPIES_MAX files at a time, at most PLACE_LARGE_COPIES_MAX of them over PLACE_LARGE_OVER_BYTES, so a small
+//   file does not wait for another start's large ones. A file
 //   whose write got no answer, or a 429 or 5xx, is copied again on ARCHIL_BACKOFF, its turn let go while it waits
 //   (workspace/archil-again.ts). A copy that still fails, or whose next try would start past the deadline, refuses the
 //   start in words (at the deadline, with the files' number and size), and what it wrote is removed: tried again on the
@@ -56,7 +58,7 @@ import { serverRunWorkspace } from "./workspace/server-run-workspace.js";
 import { type RunDisk, runDiskOf } from "./workspace/run-disk.js";
 import { isWorkspaceError, type Workspace, WorkspaceError } from "./workspace/index.js";
 import {
-  answerOf, copyFilesInto, type FileRecord, fileSeen, type FileUploadAnswer, recordText, INPUTS_DIR, isUploadedFile, MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, mismatchOf, pathProblem, readyFilesOf, type Received, reservation, sentInOneCall, slots,
+  answerOf, copyFilesInto, type FileRecord, fileSeen, type FileUploadAnswer, recordText, INPUTS_DIR, isUploadedFile, MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, mismatchOf, pathProblem, readyFilesOf, type Received, reservation, sentInOneCall,
   type UploadedFile, type UploadStore, CONTENT_PIECE, piecesOf,
 } from "./uploads.js";
 import { Readable } from "node:stream";
@@ -86,10 +88,20 @@ const indexedHere = new WeakSet<Map<string, Promise<unknown>>>();
 const unnamedHere = new WeakMap<Map<string, Promise<unknown>>, Promise<string[]>>();
 /** Each file's marks of the runs started with it. */
 const MARKS = "runs";
-/** How many files the server copies into run folders at once, across every start: its one HTTP/2 connection to
- *  Archil's S3 host carries them all, and with 3 or more 10 MiB writes in flight Archil's gateway resets their streams
- *  (NGHTTP2_ENHANCE_YOUR_CALM), measured live. Two at a time copied 20 files of 10 MiB in 11 to 14 s. */
-export const PLACE_CONCURRENCY = 2;
+/** How many large files the server copies into run folders at once, across every start, and how many files one start
+ *  copies at once. Never more: the server's one HTTP/2 connection to Archil's S3 host carries them all, and with 3 or
+ *  more 10 MiB writes in flight Archil's gateway resets their streams (NGHTTP2_ENHANCE_YOUR_CALM), measured live. Two at
+ *  a time copied 20 files of 10 MiB in 11 to 14 s. */
+export const PLACE_LARGE_COPIES_MAX = 2;
+/** How many files of any size it copies at once, across every start: one more than the large ones, so one slot is never a
+ *  large file's. */
+export const PLACE_COPIES_MAX = PLACE_LARGE_COPIES_MAX + 1;
+/** A file over this many bytes is large, and one of unknown size too. 1 MiB: a small write beside two large ones adds at
+ *  most a tenth of one of the 10 MiB writes the gateway's limit was measured with, and is soon over. */
+export const PLACE_LARGE_OVER_BYTES = 2 ** 20;
+/** How many small copies of stopped starts may still be unanswered with their slots given back: nothing cancels a write,
+ *  so each is one more in flight beside PLACE_COPIES_MAX. As many as one start copies at once. */
+export const PLACE_LEFT_MAX = PLACE_LARGE_COPIES_MAX;
 /** The pauses between tries of an Archil write that got no answer, or a 429 or 5xx (archil-again.ts archilAgain), at a
  *  start's copy and an upload's write alike: 1 s, doubling, at most 16 s, each its lower half and a random part of the
  *  rest (so the copies a gateway reset together do not come back together), so a 45 s budget holds about 6 tries. */
@@ -159,6 +171,56 @@ async function readBody(body: AsyncIterable<Buffer>, keep: number): Promise<{ by
 }
 
 const tooLarge = (): ApiError => new ApiError("payload_too_large", `the body is over ${MAX_UPLOAD_BYTES} bytes, this server's largest upload`, { details: { limit: "max_upload_bytes" } });
+
+/** The copy slots every start's placing shares. A file's copy runs once fewer than PLACE_COPIES_MAX run and, for a large
+ *  file, fewer than PLACE_LARGE_COPIES_MAX large ones. A freed slot goes to the first waiting that may run, in the order
+ *  they came: a small file passes a large one that waits only while that many large ones run, so a large one never waits
+ *  for small ones that came after it. `size` is the file's, as its record says it.
+ *  A copy's slot is given back when it ends, however it ends. A small one's is given back once its start is stopped
+ *  (`stop`: cancelled, or out of time) too, its call still unanswered, while no more than PLACE_LEFT_MAX are out so. A
+ *  large one's never is: its write is still in flight. */
+export function copySlots() {
+  let running = 0;
+  let large = 0;
+  let left = 0;
+  const waiting: { readonly large: boolean; readonly go: () => void }[] = [];
+  const fits = (isLarge: boolean): boolean => running < PLACE_COPIES_MAX && !(isLarge && large >= PLACE_LARGE_COPIES_MAX);
+  const take = (isLarge: boolean): void => {
+    running++;
+    if (isLarge) large++;
+  };
+  const give = (isLarge: boolean): void => {
+    running--;
+    if (isLarge) large--;
+    const at = waiting.findIndex((one) => fits(one.large));
+    if (at < 0) return;
+    const [next] = waiting.splice(at, 1);
+    take(next!.large);
+    next!.go();
+  };
+  return async (size: number | undefined, stop: AbortSignal, copy: () => Promise<void>): Promise<void> => {
+    const isLarge = !(size !== undefined && size >= 0 && size <= PLACE_LARGE_OVER_BYTES);
+    if (fits(isLarge)) take(isLarge);
+    else await new Promise<void>((go) => waiting.push({ large: isLarge, go }));
+    let givenBack = false;
+    const leave = (): void => {
+      if (isLarge || left >= PLACE_LEFT_MAX) return;
+      givenBack = true;
+      left++;
+      give(isLarge);
+    };
+    try {
+      // A start stopped before this is not heard below: its copy refuses at once.
+      const copied = copy();
+      stop.addEventListener("abort", leave, { once: true });
+      await copied;
+    } finally {
+      stop.removeEventListener("abort", leave);
+      if (givenBack) left--;
+      else give(isLarge);
+    }
+  };
+}
 
 /** Waits for every one of `works`, then throws the first failure in their order: what a failed make removes is never
  *  written again by one still under way. */
@@ -550,8 +612,8 @@ export function archilUploads(options: ArchilUploadsOptions) {
   /** Each uploads disk's per-file turns (WorkspaceUploads commits), by its id: one map for every request on it. */
   const turns = new Map<string, Map<string, Promise<unknown>>>();
   const onStore = storeTurns(store, { keyOf: (id) => `upload.turn.${id}`, what: "the file" });
-  /** The copy slots every start's placing shares (PLACE_CONCURRENCY). */
-  const copying = slots(PLACE_CONCURRENCY);
+  /** The copy slots every start's placing shares. */
+  const copying = copySlots();
   const turnsOf = (diskId: string): Map<string, Promise<unknown>> => {
     let held = turns.get(diskId);
     if (!held) turns.set(diskId, (held = new Map()));
@@ -635,7 +697,7 @@ export function archilUploads(options: ArchilUploadsOptions) {
     /** The start's files, once their records are read, and how many are copied. */
     let sent: { readonly count: number; readonly bytes: number } | undefined;
     let copied = 0;
-    /** The longest a file of this start waited for a copy slot (PLACE_CONCURRENCY), in ms. */
+    /** The longest a file of this start waited for a copy slot (copySlots), in ms. */
     let waited = 0;
     const sayRefused = (why: "late" | "cancelled" | "failed"): void => {
       took("run.files.refused", placingAt, { why, in: step, ...(sent ? { count: sent.count, bytes: sent.bytes, copied, waited: Math.round(waited) } : {}) });
@@ -743,9 +805,9 @@ export function archilUploads(options: ArchilUploadsOptions) {
       });
       ready.catch(() => undefined);
       const copyAt = stepNow();
-      const turn = (copy: () => Promise<void>): Promise<void> => {
+      const turn = (copy: () => Promise<void>, file: UploadedFile): Promise<void> => {
         const asked = stepNow();
-        return copying(async () => {
+        return copying(file.size_bytes, signal, async () => {
           waited = Math.max(waited, stepNow() - asked);
           await copy();
           copied++;
@@ -754,7 +816,7 @@ export function archilUploads(options: ArchilUploadsOptions) {
       try {
         // An earlier run's files come into the folder at its claim (runner/earlier-folder.ts): their names are taken.
         const taken = launch.filesFromRun ? await serverRunWorkspace(store, launch.filesFromRun.run, { data: "", sealKey, env, ...(options.control?.makeDisk ? { makeDisk: options.control.makeDisk } : {}) }) : null;
-        await copyFilesInto(archilWorkspace(runDisk, runKey(agentId, runId), { tell }), files, (file) => uploads.bytes(file), { concurrency: PLACE_CONCURRENCY, turn, signal, again: { after: copyAgain, deadlineAt }, ready, ...(taken ? { taken } : {}) });
+        await copyFilesInto(archilWorkspace(runDisk, runKey(agentId, runId), { tell }), files, (file) => uploads.bytes(file), { concurrency: PLACE_LARGE_COPIES_MAX, turn, signal, again: { after: copyAgain, deadlineAt }, ready, ...(taken ? { taken } : {}) });
       } finally {
         // Settled before the placing is, so no folder lands after an undo.
         await ready.catch(() => undefined);

@@ -30,6 +30,7 @@ import { CODEX_BINARY_SHA256, CODEX_VERSION, CodexHostJailNotInstalled } from ".
 import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import type { SessionPayer } from "./payer.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM, type ThreadRecord } from "./rollout.js";
+import { danglingCalls } from "./transcript.js";
 import type { CodexEgress } from "./host/egress.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
 import type { HeldStateSeed } from "./state-seed.js";
@@ -138,8 +139,8 @@ export interface CodexAdapterOptions {
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /** For tests: a command that speaks app-server's protocol instead of Codex (needs AGENTRUN_CODEX_STANDIN=1 under a test runner). */
   standIn?: { command: string; args?: string[]; env?: Record<string, string> };
-  /** For tests: the clock a code-mode host's silence (HOST_SILENCE_MS) is timed on, which the test moves instead of waiting
-   *  out the minute. Default the real one. */
+  /** For tests: the clock a code-mode host's silence (HOST_SILENCE_MS) and the wait for host calls that still run are timed
+   *  on, which the test moves instead of waiting them out. Default the real one. */
   clock?: SilenceClock;
   /** For tests: the clock Codex's own quiet in an open turn (CODEX_IDLE_MS) is timed on, apart from `clock`. Default the
    *  real one. */
@@ -847,7 +848,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
             // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
             if (options.stopped) await answerStoppedCalls(drive, rollout);
-            await settleTurn(drive, { unsent, ...(options.stopped ? { stopped: true } : {}), ...(options.opening === undefined ? {} : { host: options.opening }), ...(options.givenBack ? { givenBack: options.givenBack } : {}) });
+            await settleTurn(drive, { unsent, ...(options.stopped && !options.notByPerson ? { stopped: true, inCall: danglingCalls(rollout).length > 0 } : {}), ...(options.opening === undefined ? {} : { host: options.opening, ...(options.stopped && { keepSteers: false }) }), ...(options.givenBack ? { givenBack: options.givenBack } : {}) });
             session.settled();
             // Its input is carried into the next message, under that message's id: no client's turn starts under its own. A
             // client whose send is still queued (not yet in the log) waits on.
@@ -892,13 +893,13 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return { turn: open.placed, givenBack: [...new Set([...unasked, ...[...unread, ...pendingSubmissions(state)].map(({ id }) => id)])] };
         },
         stoppedUnread: (id) => stoppedUnread(drive.state(), id),
-        async stopUnread(ids) {
+        async stopUnread(ids, options) {
           return session.inLine(async () => {
             // A turn a message ahead of this one began has what was unread: nothing is left to withdraw, and its end may be far off.
             if (session.phase === "turning") return;
             await ready();
             const rollout = await resumedRollout(new NativeJournal(drive), spec);
-            await withdrawStopped(drive, ids, owedSubmissions(drive.state(), [...ids], summarizeRollout(rollout)).map((s) => s.id));
+            await withdrawStopped(drive, ids, owedSubmissions(drive.state(), [...ids], summarizeRollout(rollout)).map((s) => s.id), options);
           });
         },
         turnEnd: session.turnEnd,

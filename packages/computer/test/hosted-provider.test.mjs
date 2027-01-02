@@ -3103,6 +3103,22 @@ test("Archil: connect gives a client that syncs after each call that may change 
 	assert.ok(fake.syncs.length > before);
 });
 
+test("exclusive connections observe refused saves even when the changing call itself failed", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	for (let i = 0; i < 2; i++) {
+		const connection = made(await provider.connect(ref));
+		const saves = [];
+		connection.watchMount(async look => saves.push(look ? "refused" : "saved"));
+		only(fake).box.syncExit = 17;
+		await connection.client.call("files.remove", { path: "/workspace/missing" });
+		only(fake).box.syncExit = 0;
+		await connection.client.call("exec.run", { argv: ["true"] });
+		assert.deepEqual(saves, ["refused", "saved"]);
+		await connection.close();
+	}
+});
+
 // --- pid1 ---
 
 test("pid1: the machine's command is the entrypoint; the daemon goes in beside its path and is moved into place, and init starts with no start step", async () => {
@@ -3683,6 +3699,7 @@ test("shared commands on both first and fresh connections check the disk, start 
 	m.box.mounted = original;
 	for (const method of ["exec.run", "process.start"]) {
 		const conn = made(await provider.connect(ref));
+		assert.equal(conn.watchMount, undefined);
 		const call = () => conn.client.call(method, { argv: ["pwd"] });
 		const before = fake.syncs.length;
 		made(await call());
@@ -3758,7 +3775,9 @@ test("on a host that can sleep, a shared computer too busy to sleep keeps its ow
 	const ref = made(await create(provider, { ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } }));
 	notes.length = 0; // Only notes after create and its network probe.
 	const deadline = only(fake).labels[DEADLINE];
-	const result = await provider.release(ref, "stop");
+	const missed = [];
+	const result = await provider.release(ref, "stop", { onUnsaved: note => missed.push(note) });
+	assert.deepEqual(missed, [{ code: "refused", left: true }]);
 	assert.match(result.error.message, /busy/);
 	assert.equal(only(fake).init.deadline, deadline);
 	assert.deepEqual(made(await sweep(provider, { now: new Date(Date.parse(deadline) - 1) })), { deleted: [], kept: 1 });
@@ -3789,7 +3808,9 @@ test("a computer on a shared disk whose last save fails is not deleted: it stand
 	const { provider, fake, notes, again, ref } = await onShared(() => save);
 	const deadline = only(fake).labels[DEADLINE];
 	for (let n = 0; n < 2; n++) {
-		const { error } = await provider.release(ref, "delete");
+		const missed = [];
+		const { error } = await provider.release(ref, "delete", { onUnsaved: note => missed.push(note) });
+		assert.deepEqual(missed, [{ code: "refused", left: true }]);
 		assert.equal(error.code, "refused");
 		assert.equal(error.left, true);
 		assert.match(error.message, /was not deleted: files in it are not saved yet .*sync failed/);
@@ -3806,11 +3827,15 @@ test("a computer on a shared disk whose last save fails is not deleted: it stand
 });
 
 test("a computer on a shared disk whose last save fails is deleted once its deadline has passed", async (t) => {
-	const { provider, fake, notes, ref } = await onShared(() => NOT_SAVED);
+	let saves = 0;
+	const missed = [];
+	const { provider, fake, notes, ref } = await onShared(() => (++saves, NOT_SAVED));
 	t.mock.timers.enable({ apis: ["Date"], now: Date.parse(only(fake).labels[DEADLINE]) });
-	made(await provider.release(ref, "delete"));
+	made(await provider.release(ref, "delete", { onUnsaved: note => missed.push(note) }));
 	t.mock.timers.reset();
 	await nothingLeft(fake, "deadline");
+	assert.equal(saves, 1);
+	assert.deepEqual(missed, [{ code: "refused", left: false }]);
 	assert.match(notes.at(-1).note, /was deleted, and .*sync failed/);
 });
 
@@ -3865,3 +3890,94 @@ for (const operation of ["attach", "second create"]) {
 		made(await provider.release(ref, "delete"));
 	});
 }
+
+for (const paused of [true, false]) test(`stopping at once skips the shared disk on a ${paused ? "paused" : "running"} computer`, async () => {
+	const calls = [];
+	const { provider, fake, ref } = await onShared(() => (calls.push("save"), SAVED));
+	if (paused) Object.assign(only(fake), { state: "stopped", parked: true });
+	made(await provider.release(ref, "delete", {
+		withoutSave: true, onUnsaved: note => calls.push(note), afterCheckin: async () => { calls.push("checked"); },
+	}));
+	assert.deepEqual(calls, ["checked", { code: "stopped_at_once", left: false }]);
+	await nothingLeft(fake, "stopped at once");
+});
+
+test("an exclusive folder still saves when stopped at once and a checkin error alone loses nothing", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] }, archil: { checkin: { exitCode: 1, output: "busy" } } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	const before = fake.syncs.length;
+	made(await provider.release(ref, "delete", { withoutSave: true, onUnsaved: assert.fail }));
+	assert.equal(fake.syncs.length, before + 1);
+	await nothingLeft(fake, "exclusive");
+});
+
+test("a failed exclusive sync is reported once despite a successful delete", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	only(fake).box.syncExit = 7;
+	const missed = [];
+	made(await provider.release(ref, "delete", { onUnsaved: note => missed.push(note) }));
+	assert.deepEqual(missed, [{ code: "refused", left: false }]);
+	await nothingLeft(fake, "exclusive failed");
+});
+
+test("a shared delete by id can bypass an in-flight save", async () => {
+	const waiting = Promise.withResolvers(), save = Promise.withResolvers();
+	const { provider, fake, ref } = await onShared(() => (waiting.resolve(), save.promise));
+	const first = provider.release(ref, "delete");
+	await waiting.promise;
+	const labels = only(fake).labels;
+	const missed = [];
+	try {
+		made(await provider.releaseById(ref.id, { "agentrun.run": labels["agentrun.run"] }, { withoutSave: true, onUnsaved: note => missed.push(note) }));
+		assert.deepEqual(missed, [{ code: "stopped_at_once", left: false }]);
+		await nothingLeft(fake, "interrupted save");
+	} finally {
+		save.resolve(SAVED);
+		await first;
+	}
+});
+
+test("an already absent shared mount is no proof that an earlier save landed", async () => {
+	const { provider, fake, ref } = await onShared(() => ({ exitCode: 3, output: "" }));
+	let saved = false;
+	made(await provider.release(ref, "delete", { onSaved: () => { saved = true; } }));
+	assert.equal(saved, false);
+	await nothingLeft(fake, "absent mount");
+});
+
+test("a healthy shared disk gets its final save past the deadline", async t => {
+	let saves = 0;
+	const { provider, fake, ref } = await onShared(() => (++saves, SAVED));
+	t.mock.timers.enable({ apis: ["Date"], now: Date.parse(only(fake).labels[DEADLINE]) + 1 });
+	const results = [];
+	made(await provider.release(ref, "delete", { onUnsaved: note => results.push(note), onSaved: () => results.push("saved") }));
+	t.mock.timers.reset();
+	assert.equal(saves, 1);
+	assert.deepEqual(results, ["saved"]);
+	await nothingLeft(fake, "deadline");
+});
+
+test("stop withoutSave parks an agent's own computer", async () => {
+	const { provider, fake, ref } = await onShared(() => SAVED);
+	only(fake).labels["agentrun.owner"] = "agent:one";
+	const paused = [];
+	fake.host.facts.parks = "pause";
+	Object.assign(fake.host, { pause: async id => paused.push(id), resume: async () => {} });
+	made(await provider.release(ref, "stop", { withoutSave: true, onUnsaved: assert.fail }));
+	assert.deepEqual(paused, [ref.id]);
+	assert.deepEqual(fake.live().map(m => m.id), [ref.id]);
+});
+
+test("a confirmed lost exclusive mount checks in and deletes without waiting for another save", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] }, archil: { checkin: { exitCode: 1, output: "disconnected" } } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	only(fake).box.syncExit = 7;
+	const before = fake.syncs.length;
+	const missed = [];
+	made(await provider.release(ref, "delete", { mountLost: true, onUnsaved: note => missed.push(note), onSaved: assert.fail }));
+	assert.equal(fake.syncs.length, before);
+	assert.equal(fake.rootRuns.filter(r => r.verb === "checkin").length, 1);
+	assert.deepEqual(missed, [{ code: "gone", left: false }]);
+	await nothingLeft(fake, "lost mount");
+});

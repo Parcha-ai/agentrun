@@ -7,7 +7,7 @@ import { type ToolExecutionResult, ROOT_CONVERSATION_ID } from "@earendil-works/
 import { fileUnderCut } from "../file-under-cut.js";
 import { cutFileText } from "../run-file-cut.js";
 import { type RunCut, runCutValues } from "../run-cut.js";
-import { cutsAsText, fileEntry, FILE_LIST_CAP, listFiles, RUN_FILE_CUT_MAX } from "../run-files.js";
+import { cutsAsText, fileEntry, FILE_LIST_CAP, PACK_VIEW, listFiles, RUN_FILE_CUT_MAX } from "../run-files.js";
 import { typeOf } from "../file-types.js";
 import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth } from "../home-path.js";
 import { forModel, forModelBlocks } from "../result.js";
@@ -22,10 +22,12 @@ import { piShaped, runEntries } from "../store-reads/journal.js";
 import { readRun } from "../store-reads/runs.js";
 import { AgentArchived, AgentDeleting, type AgentRow, type Store, StoreConstraint, StoreLaunchMissing, type TriggerRow } from "../store/index.js";
 import { isFinalRunState } from "../store/run-states.js";
-import { knownWorkerLimits, LEAD, startRowId, TEAM_DIR, TEAM_STOPPED, TEAM_TOOL, teamMessagesMax } from "../team.js";
+import { MAX_MESSAGE, messageTooLong } from "../message-limit.js";
+import { knownWorkerLimits, teamMessageContent, LEAD, PERSON_STOPPED, startRowId, TEAM_DIR, TEAM_STOPPED, TEAM_TOOL, teamMessagesMax } from "../team.js";
 import { type TeamBounds, TEAM_USUAL } from "../env-switch.js";
 import { runRevision } from "../default-tools.js";
 import { hasWildcardTeamAgents, isLeadBody, TEAM_AGENTS_MAX, TEAM_AGENTS_WILDCARD, teamListOf } from "../team-list.js";
+import { personStopOf } from "../team-person-stop.js";
 import { moreThan } from "../team-rights.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { permissionOf, type PermissionSettings } from "../tool-gate.js";
@@ -35,6 +37,7 @@ import { workerOf } from "../team-proof.js";
 import { isObject, type Json } from "../validate.js";
 import { centsDown, centsUp, type RunMoney } from "../host-cap.js";
 import { mostOf } from "@parcha/agentrun-kernel/kernel/cap";
+import { RUN_EGRESS_NONE } from "../run-egress.js";
 import { readLaunchBody } from "../run-launch.js";
 import { ApiError } from "../errors.js";
 import { storeTurns } from "../store-turn.js";
@@ -44,7 +47,7 @@ import { automatic } from "../workspace/automatic.js";
 import { foldedName } from "../workspace/folded.js";
 import { storeSecrets } from "./store-secrets.js";
 import { FILE_PART, filePartAnswer, type ListedWorker, listAnswer, readAnswer } from "../team-answer.js";
-import { ensureTeamWake, moneyNow, NO_START, onlyWaiting, standing, stoppedSince, teamWake, teamWakeId, type Worker, workersOf, yetToFire } from "../team-workers.js";
+import { ensureTeamWake, moneyNow, NO_START, onlyWaiting, standing, teamWake, teamWakeId, type Worker, workersOf, yetToFire } from "../team-workers.js";
 import { workerWaitsLine } from "../wake-run.js";
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
@@ -64,6 +67,7 @@ const MORE_SHOWN = 10;
 const FIELDS: Readonly<Record<string, readonly string[]>> = { start: ["action", "agent_id", "name", "content", "max_cost_usd"], list: ["action"], read: ["action", "name", "path", "from", "save"], message: ["action", "name", "to", "content"], stop: ["action", "name"] };
 
 export type TeamDeps = {
+  readonly makeDisk?: import("../workspace/server-run-workspace.js").ServerRunWorkspaceOptions["makeDisk"];
   readonly store: Store;
   readonly env: NodeJS.ProcessEnv;
   readonly data: string;
@@ -280,6 +284,8 @@ async function start(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>
       (launch.browserSends && (!(await hooked(store.settings)) || !(await store.runs.fetchScope(run.runId))))) {
     return refuse("your run holds limits a worker would not, so it starts none.");
   }
+  // Nor would a worker's computer be held to no network (run-egress.ts): its start is the server's, with no egress.
+  if (launch.egress === RUN_EGRESS_NONE) return refuse("your run's computer has no network and a worker's would, so it starts none.");
   // Only its person's next message opens such a run again (store.runs.reopen), so no worker's news would reach it.
   if (launch.features?.turn_budget_v1) return refuse("your run has a budget for each turn, so nothing can wake it when a worker ends: it starts none.");
   // A run that is denied the wake tool never wakes, by the server's wake neither.
@@ -429,7 +435,9 @@ async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown
   const { store, data, sealKey, env } = deps;
   const run = worker.run;
   if (!run) return refuse("it has not started yet.");
-  const workspace = await serverRunWorkspace(store, run.id, { data, sealKey, env });
+  const workspace = await serverRunWorkspace(store, run.id, { data, sealKey, env, ...(deps.makeDisk ? { makeDisk: deps.makeDisk } : {}) });
+  const status = workspace?.lastPack ? { files_note: PACK_VIEW } : {};
+  const shownFiles = (answer: string) => workspace?.lastPack ? JSON.stringify({ ...JSON.parse(answer), ...status }) : answer;
   const { path, from = 0, save } = args;
   if (save != null && (typeof save !== "boolean" || path == null)) return refuse("save is true, with path: the file is copied into your own folder.");
   if (path == null) {
@@ -440,7 +448,7 @@ async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown
     // The question it waits on now, never one its person has answered.
     const question = (await momentOverStore(store, run.id))?.awaitingAnswer ? asked : undefined;
     const files = workspace ? (await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS })).files.map((file) => cut(file.path)).sort() : [];
-    return checked(deps, readAnswer({ name: worker.name, runId: run.id, state, words: cut(words), ...(question === undefined ? {} : { question: cut(question) }), letters: letters.map(cut), files }), args);
+    return checked(deps, shownFiles(readAnswer({ name: worker.name, runId: run.id, state, words: cut(words), ...(question === undefined ? {} : { question: cut(question) }), letters: letters.map(cut), files })), args);
   }
   if (typeof path !== "string" || typeof from !== "number" || !Number.isSafeInteger(from) || from < 0) return refuse("path is one of its files, and from a place in it, 0 or more.");
   let rel: string;
@@ -470,9 +478,9 @@ async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown
     }
     // The run's process writes it, as it writes any file of its folder (team-tool.ts). The text goes in a block of its
     // own: what is cut from it on the way there must not break the words around it.
-    return forModelBlocks([{ type: "text", text: JSON.stringify({ name: worker.name, path: rel, save_to: to, chars: text.length, ...(shown.cut ? { cut: true } : {}) }) }, { type: "text", text }]);
+    return forModelBlocks([{ type: "text", text: JSON.stringify({ name: worker.name, path: rel, save_to: to, ...status, chars: text.length, ...(shown.cut ? { cut: true } : {}) }) }, { type: "text", text }]);
   }
-  return checked(deps, filePartAnswer({ name: worker.name, path: rel, from, text }), args);
+  return checked(deps, shownFiles(filePartAnswer({ name: worker.name, path: rel, from, text })), args);
 }
 
 /** How many messages the team `lead` leads has sent: each is a row, one to the lead too (noteLetter). */
@@ -541,7 +549,8 @@ async function message(deps: TeamDeps, run: TeamRun, me: { readonly lead: string
   const worker = typeof to === "string" ? workers.get(to) : undefined;
   if (!worker || worker.run?.id === run.runId) return refuse(NOT_YOURS);
   if (offReason(worker.row?.disabled) === TEAM_STOPPED) return refuse("that worker was stopped: start another one for what is left.");
-  if (worker.run && (await stoppedSince(store, worker.run.id))) return refuse(`${worker.name} was stopped: only its person opens it again.`);
+  const stands = worker.run && (await personStopOf(store, worker.run.id))?.stands;
+  if (stands) return refuse(stands.cancelled ? `${worker.name} was cancelled by its person: it takes no more messages.` : PERSON_STOPPED);
   const shut = await mayNotOpen(store, run, me?.lead, worker, workers, bounds, now);
   if (shut) return refuse(shut);
   return send(deps, lead, run, worker, me ? me.name : LEAD, content, call, now);
@@ -570,6 +579,13 @@ export async function teamCall(deps: TeamDeps, run: TeamRun, args: Record<string
   const me = await workerOf(store, run.runId, run.labels);
   const lead = me?.lead;
   if (me && action !== "list" && action !== "message") return refuse("another run started you: you may only list and message.");
+  // Only messages to workers go through message delivery. Check before taking the store turn.
+  if (action === "message" && !(me && (args.to ?? args.name) === LEAD) && typeof args.content === "string") {
+    const delivered = teamMessageContent(me?.name ?? LEAD, args.content);
+    if (messageTooLong(delivered)) {
+      return refuse(`This would send ${delivered.length} characters (${args.content.length} in content plus the sender lines). The limit is ${MAX_MESSAGE}. Send a shorter text or split it into two messages.`);
+    }
+  }
   if (action === "list") return list(deps, run, lead, args, now);
   if (action === "start") return inTurn(store, run.runId, () => start(deps, run, args, now));
   if (action === "message") return inTurn(store, lead ?? run.runId, () => message(deps, run, me, args, callId ?? String(now), now));

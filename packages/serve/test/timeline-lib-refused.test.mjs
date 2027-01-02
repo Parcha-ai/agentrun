@@ -4,7 +4,7 @@
 // "no model request sent", never "Cost so far: $0 over 1 model request".
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { answeredRequests, REQUEST_STARTED, timelineOf } from "../dist/timeline/index.js";
+import { answeredRequests, runMetricsOf, REQUEST_STARTED, timelineOf } from "../dist/timeline/index.js";
 import { TOO_LONG, withTooLongWords } from "../dist/too-long.js";
 import { assistant, custom, user } from "./timeline-lib-support.mjs";
 
@@ -130,4 +130,38 @@ test("a request the provider refused for its length reads in plain words before 
     const [cli] = failedRows(servedRows([user("go"), started(), refused("Prompt is too long", { api })]));
     assert.equal(cli.text, "Prompt is too long", api);
   }
+});
+
+for (const state of ["ended", "parked"]) {
+  const message = `refused before it was sent: the run ${state} before the request could be sent`;
+  const closed = { type: "agentrun_proxy", message };
+
+  test(`a request held back when the run ${state} adds no error, request or cost`, () => {
+    const prior = [user("go"), started(), priced("one")];
+    for (const error of [proxyRefused(closed), messagesRefused(closed)]) {
+      const entries = [...prior, error];
+      assert.deepEqual(rowsOf(entries), rowsOf(prior));
+      assert.deepEqual(runMetricsOf(entries), runMetricsOf(prior));
+      assert.deepEqual(answeredRequests(entries), answeredRequests(prior));
+    }
+  });
+
+  test(`a provider quoting the ${state} refusal and other proxy refusals keep their error text`, () => {
+    for (const error of [
+      proxyRefused({ type: "invalid_request_error", message }),
+      proxyRefused({ ...closed, message: message + "." }),
+      proxyRefused({ ...closed, message: "refused before it was sent: model unavailable" }),
+    ]) {
+      const rows = rowsOf([user("go"), error]);
+      assert.deepEqual(failedRows(rows).map((row) => row.text), [error.model[0].errorMessage]);
+    }
+  });
+}
+
+test("a sent request keeps a provider error even with the proxy's exact type and words", () => {
+  const error = proxyRefused({ type: "agentrun_proxy", message: "refused before it was sent: the run ended before the request could be sent" });
+  error.model[0].agentrunRequestOutcome = { kind: "answer" };
+  const entries = [user("go"), started(), error];
+  assert.deepEqual(failedRows(rowsOf(entries)).map((row) => row.text), [error.model[0].errorMessage]);
+  assert.equal(runMetricsOf(entries).requests, 1);
 });

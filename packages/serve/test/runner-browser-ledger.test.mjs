@@ -14,7 +14,7 @@ import * as faux from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { CANARY } from "./fixtures/faux-jev-web.mjs";
-import { scratch, withEnv } from "./support.mjs";
+import { scratch, withEnv, wholeLines } from "./support.mjs";
 
 const { TOOLS, FAUX_BROWSER_ENV } = await import("../dist/tools.js");
 const { FAUX_ENV } = await import("../dist/model.js");
@@ -81,7 +81,7 @@ async function browse(t, { ledger, env = {}, tool = "snapshot", held = [] }) {
   const conversation = await harness.root(ctx, { agent: { model: { provider: "faux", modelId: "faux-1" }, tools: binding.tools }, init: async (tx, id) => { for (const write of lifecycle.onConversation) await write(tx, Number(id)); } });
   for (const settle of lifecycle.beforeResume) await settle(harness);
   await (await conversation.submit({ type: "input", content: "Browse." }, ctx)).wait(ctx);
-  const ops = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)).map((line) => line.op);
+  const ops = () => wholeLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line)).map((line) => line.op);
   return { results, ops, release: async () => { for (const stop of lifecycle.beforeRelease) await stop(harness); } };
 }
 

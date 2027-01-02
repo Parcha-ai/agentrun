@@ -11,7 +11,7 @@ import { KEY as MONID_KEY } from "./fixtures/faux-monid.mjs";
 import { REQUEST_USD } from "./fixtures/faux-tools-cost.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { ended, started } from "./learn-support.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 import { raw } from "./store-target.mjs";
 
 const FAUX = new URL("./fixtures/faux-tools-cost.mjs", import.meta.url).pathname;
@@ -111,7 +111,7 @@ test("a run whose paid call charged an unknown amount: usd is null, the call abs
 test("a learning run a follow-up opened again: the follow-up's paid call is the job's, in tools_usd, usd and the usage lines; a run with no follow-up keeps its whole charge (#3234 review)", { timeout: 240_000 }, async (t) => {
   const { api, calls } = await server(t, { learning: "on" });
   // The enrich runs monid answered (its run requests, never an endpoint's inspection).
-  const enriched = () => readFileSync(calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((one) => one.path === "/v1/run" && one.endpoint === "/person/enrich").length;
+  const enriched = () => wholeLines(readFileSync(calls, "utf8")).map((line) => JSON.parse(line)).filter((one) => one.path === "/v1/run" && one.endpoint === "/person/enrich").length;
   const CALL = 'Call monid__faux__person__enrich with {"body":{"name":"Ada"}}';
   for (const id of ["once", "again"]) {
     const saved = await api("POST", "/agents", agent(id, { learning: true, tools: [ENRICH], tool_settings: allowed(ENRICH) }));
@@ -157,7 +157,7 @@ test("a run still at work: tools_usd is null, never a figure read apart from usd
   await follow(api, run.body.run_id, ["input_required"], { deadlineMs: 60_000 });
   const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
   assert.equal(view.pending?.kind, "approval", `the run waits on the second call's approval: ${JSON.stringify(view.pending)}`);
-  assert.equal(readFileSync(calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((one) => one.path === "/v1/run" && one.endpoint === "/person/enrich").length, 1, "the paid call ran before the wait");
+  assert.equal(wholeLines(readFileSync(calls, "utf8")).map((line) => JSON.parse(line)).filter((one) => one.path === "/v1/run" && one.endpoint === "/person/enrich").length, 1, "the paid call ran before the wait");
   assert.equal(view.cost.tools_usd, null, `a run at work: tools_usd is unknown until it ends: ${JSON.stringify(view.cost)}`);
   assert.equal(typeof view.cost.usd, "number", `a run at work has its usd so far: ${JSON.stringify(view.cost)}`);
   assert.equal(view.cost.billable_usd, view.cost.usd, `a run at work with no browser race: billable_usd is usd, never null: ${JSON.stringify(view.cost)}`);

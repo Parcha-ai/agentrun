@@ -764,13 +764,15 @@ export interface AdapterSession {
   /** Record the open turn as ended, interrupted, and send nothing: the turn is not to be resumed (a person stopped it, and
    *  an interrupt writes no end in the session). Only when `state` is `open_turn`; the session is `idle` after, here and
    *  when a later process opens it, and the next `send` is a turn of its own. A host that closes a cut turn of its own
-   *  prompt names it (`opening`): that one is withdrawn and never carried, and the rest is left as it is. `stopped`: a
+   *  prompt names it (`opening`): that one is withdrawn and never carried. With both `opening` and `stopped`, the host
+   *  takes back queued steers, so the session drops its copies. With `opening` alone it leaves them pending. `stopped`: a
    *  person stopped the run, so each call the turn left with no answer is answered as stopped before the turn's end is
    *  written, its sub-agents' too, and the next turn runs none of them. An adapter whose next turn never runs a call an
-   *  ended turn left has nothing to do for it. `givenBack`: the messages of the turn (steer) that the host sends again, each
+   *  ended turn left has nothing to do for it. `notByPerson`: that stop was the host's or not known to be a person's, so
+   *  the model is told of none. `givenBack`: the messages of the turn (steer) that the host sends again, each
    *  as a turn of its own. They leave the turn, and every other one its harness never had is carried by the next prompt, told
    *  as stopped. Read by an adapter that has `stopUnread`. */
-  settleOpenTurn(options?: { opening?: string; stopped?: boolean; givenBack?: readonly string[] }): Promise<void>;
+  settleOpenTurn(options?: { opening?: string; stopped?: boolean; notByPerson?: boolean; givenBack?: readonly string[] }): Promise<void>;
   /** Answer as stopped each call the open turn left with no answer, its sub-agents' too, and leave the turn open: a person
    *  stopped the turn and the session goes on, so what comes next runs none of them. A call whose end is recorded keeps it.
    *  A turn stopped before its harness had the person's message is settled instead, the session `idle` after: the message
@@ -778,8 +780,8 @@ export interface AdapterSession {
   stopCalls?(): Promise<void>;
   /** A client stopped the messages of these ids (steer) before the model read them: none is sent again, and the next
    *  prompt carries their words, told as stopped. The turn stays open. The same id steered again is told as taken. Absent:
-   *  the harness keeps no message a stop left unread. */
-  stopUnread?(ids: readonly string[]): Promise<void>;
+   *  the harness keeps no message a stop left unread. `unquoted`: none of their words is carried. */
+  stopUnread?(ids: readonly string[], options?: { readonly unquoted?: boolean }): Promise<void>;
   /** Whether a client stopped the message of this id so (stopUnread), in this process or one before it: a host whose
    *  runner was lost before it wrote that down sends it to no turn. Without an id: whether nothing came after the last
    *  message stopped so, so the turn still open was stopped before it, and is not to be recovered. Absent as stopUnread is. */

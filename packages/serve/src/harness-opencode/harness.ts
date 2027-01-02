@@ -59,9 +59,8 @@ export const EVENT_TRIES = 3;
 export const INTERRUPT_MS = 3_000;
 const READ_STALL_MS = 30_000;
 /** How long a drive that was not stopped waits, at its end, for the host tool calls still running to settle, when the
- *  kernel gives it no deadline (DriveContext.deadline). Codex waits for its in-flight calls the same way
- *  (run-adapters-codex/src/harness.ts:815-819 and :1125-1128), bounded by its own invocation deadline, which is
- *  codex-internal (invocationDeadline: the World's runtime deadline, else 10 minutes); this is opencode's own bound. */
+ *  kernel gives it no deadline (DriveContext.deadline). Codex waits for its in-flight calls the same way, with a bound of
+ *  its own (run-adapters-codex/src/harness.ts inflightSettled); this is opencode's. */
 export const CALLS_SETTLE_MS = 30_000;
 
 export interface OpenCodeHarnessOptions {

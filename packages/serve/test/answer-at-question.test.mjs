@@ -26,10 +26,11 @@ const TRIGGER = { answers: false, origin: { kind: "trigger", trigger_id: "t", so
  *  program says it has it only as its turn is stopped or ends. `cut`: as the turn is stopped there. `stored`: while the
  *  turn's end is written.
  *  `wait`: right before the run would wait. `placing`: sent in the turn, written after its end. `waiting`: written once the
- *  run waits.
+ *  run waits. `resting`: sent in the turn, to pi at its question, written past the run's wait for a message on its way: 2 s after
+ *  the turn's end, or as the run rests.
  *  `copying`: sent in the turn with a file, whose copy ends 4 s after the turn, past the run's wait for a message on its way.
  *  `event`: a trigger's message, not a person's. `then`: what comes right behind the message, a person's Stop or the loss
- *  of the runner, whose run another runner takes. `capped`: the run's cap has no room for the request after the question,
+ *  of the runner, whose run another runner takes, or `hung`: its first placing never ends. `capped`: the run's cap has no room for the request after the question,
  *  until a raise. `again`: the first runner is lost while the run waits, the message comes right before the second one
  *  would wait on, and `then` comes as that one writes that the wait is over. */
 async function play(t, harness, { when, holding = true, event = false, capped = false, again = false, then }) {
@@ -62,7 +63,7 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
   await server.flush?.();
 
   const once = (work) => { let done; return () => (done ??= work()); };
-  const [steering, ended, held, stopping, followed] = Array.from({ length: 5 }, () => Promise.withResolvers());
+  const [steering, ended, held, rests, stopping, followed] = Array.from({ length: 6 }, () => Promise.withResolvers());
   const text = when === "copying" ? `${WORDS} inputs/copied.txt` : WORDS;
   const steerRows = async () => (await server.commands(RUN, 0)).filter((one) => one.kind === "steer");
   const send = once(async () => {
@@ -71,14 +72,16 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
     // The runner has read the row.
     await pause(700);
   });
-  let [holds, drops, claims, shut, copies] = [0, 0, 0, capped, 0];
+  let [holds, drops, claims, shut, copies, rested] = [0, 0, 0, capped, 0, false];
   /** The requests that had left as the runner was lost. */
   let out;
   const follow = once(async () => {
     if (then === "stop") {
       await sendCommand(server, RUN, { kind: "stop" });
       await server.flush?.();
-      await pause(300);
+      // On pi an answer placed before the Stop has ended the run is in the conversation: this one is placed after.
+      if (when === "resting" && harness === "pi") await until(async () => (await server.runs.get(RUN)).state === "stopped", "the Stop ends the run");
+      else await pause(300);
     }
     if (then === "cancel") {
       await sendCommand(server, RUN, { kind: "cancel" });
@@ -94,6 +97,11 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
     held.resolve();
     return { lapsed: new Promise((resolve) => hung.push(resolve)), drop: () => void drops++, confirmed: () => {} };
   };
+  // The run rests, its claim let go in a moment: what is being placed lands first.
+  const letsGo = async () => {
+    rests.resolve();
+    await pause(500);
+  };
   const watched = (journal, first) => new Proxy(journal, { get(target, key) {
     const value = Reflect.get(target, key, target);
     if (key !== "commit") return typeof value === "function" ? value.bind(target) : value;
@@ -105,11 +113,12 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
       if (again && then && writes.some((one) => one.type === "entry" && one.value.data?.inClaim && one.value.data.answered)) await follow();
       const answer = await target.commit(batches, ...rest);
       if (ends) ended.resolve();
-      if (first && then && when !== "wait" && writes.some((one) => one.type === "entry" && one.value.kind === "agentrun.message" && one.value.data?.role === "steer")) await follow();
+      if (first && then && when !== "wait" && when !== "resting" && writes.some((one) => one.type === "entry" && one.value.kind === "agentrun.message" && one.value.data?.role === "steer")) await follow();
       return answer;
     };
   } });
-  const session = (real) => sessions.add(real) && new Proxy(real, { get(target, key) {
+  let firstOpened;
+  const session = (real) => sessions.add(real) && (firstOpened ??= real) && new Proxy(real, { get(target, key) {
     const value = Reflect.get(target, key, target);
     if (typeof value !== "function") return value;
     return (...args) => {
@@ -119,6 +128,14 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
         const cutting = target.interrupt(...args);
         return send().then(() => cutting);
       }
+      if (key === "steer" && when === "resting" && !rested) {
+        rested = true;
+        steering.resolve();
+        if (then === "hung") return new Promise(() => {});
+        return Promise.race([rests.promise, ended.promise.then(() => pause(2_000))]).then(() => then && follow()).then(() => target.steer(...args));
+      }
+      // A runner that died places nothing more.
+      if (key === "steer" && when === "resting" && then === "lost" && real === firstOpened) throw new Error("the runner died");
       if (key === "steer" && (when === "placing" || when === "waiting")) {
         steering.resolve();
         return (when === "placing" ? ended : held).promise.then(() => pause(50)).then(() => target.steer(...args));
@@ -150,8 +167,12 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
         }
         return { ...command, body: { ...command.body, text } };
       };
-      return { ...spec, ...(when === "copying" ? { messageFiles } : {}), ...(capped ? { runCap: { ...spec.runCap, turnBudget } } : {}), adapter: { ...spec.adapter, open }, lifecycle: { ...spec.lifecycle, personWait: holding ? [personWait] : [] } };
+      return { ...spec, ...(when === "copying" ? { messageFiles } : {}), ...(when === "resting" ? { stopSettleMs: 600, ...(then === "hung" ? { placingMs: 600 } : {}) } : {}), ...(capped ? { runCap: { ...spec.runCap, turnBudget } } : {}), adapter: { ...spec.adapter, open }, lifecycle: { ...spec.lifecycle, personWait: holding ? [personWait] : [], ...(when === "resting" && !then && n === 0 ? { beforeRelease: [...(spec.lifecycle?.beforeRelease ?? []), letsGo] } : {}) } };
     }, { beforePersonWait: async () => {
+      if (when === "resting" && harness === "pi" && n === 0) {
+        void send();
+        return steering.promise;
+      }
       if (when !== "wait" || (again && n === 0)) return;
       await send();
       if (then && !again && n === 0) await follow();
@@ -165,7 +186,7 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
     await send();
     await pause(800);
   }
-  if (when === "placing" || when === "waiting" || when === "copying") {
+  if (["placing", "waiting", "copying"].includes(when) || (when === "resting" && harness !== "pi")) {
     void send();
     await steering.promise;
   }
@@ -242,7 +263,7 @@ const MOMENTS = {
   codex: ["asked", "told", "cut", "stored", "wait"], // One sent before its model's answer ends drops that answer, and the question.
   opencode: ["turn", "asked", "cut", "stored", "wait"],
 };
-const NAMES = { turn: "sent before the model asks", asked: "sent as the question's call starts", told: "sent then, said taken as the turn stops", cut: "sent as that turn stops", stored: "sent as its end is written", wait: "sent before the run waits", placing: "sent in the turn, placed after it", waiting: "placed once the run waits" };
+const NAMES = { turn: "sent before the model asks", asked: "sent as the question's call starts", told: "sent then, said taken as the turn stops", cut: "sent as that turn stops", stored: "sent as its end is written", wait: "sent before the run waits", placing: "sent in the turn, placed after it", waiting: "placed once the run waits", resting: "placed as the run comes to rest" };
 const answered = (claims = 1) => ({ asked: 1, state: "ended", summary: null, claims, requests: 2, booked: 2, read: [0, 1], said: 1, taken: [true], open: 0 });
 /** An answer a Stop withdrew: neither its own turn nor the next message's has it, and the run names it. */
 const WITHDRAWN = { asked: 1, read: [0, 0], named: ["m-answer"] };
@@ -251,6 +272,16 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a run's quest
   for (const when of MOMENTS[harness]) row(`${NAMES[when]}: it is the answer, read once, and what was held is let go`, async (t) => assert.deepEqual(await play(t, harness, { when }), answered()));
   for (const when of [harness === "pi" ? "turn" : "asked", "wait"]) row(`${NAMES[when]}, nothing held: it is the answer, read once, and the run does not pause`, async (t) => assert.deepEqual(await play(t, harness, { when, holding: false }), answered()));
   for (const when of [harness === "pi" ? "turn" : "asked", "wait"]) row(`${NAMES[when]}, no room under the run's cap: nothing is sent past it, and after a raise the model reads the message once`, async (t) => assert.deepEqual(await play(t, harness, { when, capped: true }), { rest: { cap: true, requests: 1, refused: null }, ...answered(2) }));
+  // OpenCode takes none in its turn: one sent then is the next turn.
+  for (const holding of harness === "opencode" ? [] : [true, false]) {
+    const held = holding ? "" : ", nothing held";
+    row(`${NAMES.resting}${held}: it is the answer, read once`, async (t) => assert.deepEqual(await play(t, harness, { when: "resting", holding }), answered()));
+    row(`${NAMES.resting}${held}, another runner takes the run then: it gives it to the model, once`, async (t) => assert.deepEqual(await play(t, harness, { when: "resting", holding, then: "lost" }), answered(2)));
+    // Held, a message on its way keeps the wait: what is held lapses by its own bound.
+    if (!holding) row(`${NAMES.resting}${held}, and its placing does not end: the next claim gives it to the model, once`, async (t) => assert.deepEqual(await play(t, harness, { when: "resting", holding, then: "hung" }), answered(2)));
+    const withdrawn = harness === "pi";
+    row(`${NAMES.resting}${held}, a Stop then: ${withdrawn ? "the Stop withdraws it" : "sent before the question, it is the next turn"}`, async (t) => assert.deepEqual(await play(t, harness, { when: "resting", holding, then: "stop" }), withdrawn ? WITHDRAWN : { asked: 1, read: [0, 1, 1], named: [] }));
+  }
   row("sent in the turn with a file still copied as the run waits: it is the answer, read once with its file", async (t) => assert.deepEqual(await play(t, harness, { when: "copying" }), answered()));
   row("sent in the turn with a file still copied as the run would pause, nothing held: it is the answer, read once with its file", async (t) => assert.deepEqual(await play(t, harness, { when: "copying", holding: false }), answered(2)));
   row("a trigger's message answers nothing: the run waits for the person", async (t) => assert.deepEqual(await play(t, harness, { when: "stored", event: true }), { asked: 1, state: "running", requests: 1, read: [0], taken: false }));

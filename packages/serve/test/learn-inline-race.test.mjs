@@ -1,6 +1,7 @@
 // learn-inline-follow-up.test.mjs's agent and correction, with the next inline run launched while the corrected run's
 // follow-up round still runs: it starts from the correction once that round merges, or, past the runner's bound, from
 // the learning as it is. Its own file so CI's shards run it beside the other half.
+import { compileTools, withAction } from "./fixtures/compile-action.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
@@ -21,7 +22,7 @@ async function raced(t, { harness = "claude-agent", split = false, waitMs, stop 
   const held = new Promise((resolve) => (release = resolve));
   t.after(() => release());
   const fake = await fakeAnthropic({
-    reply: async (request) => {
+    reply: withAction(async (request) => {
       if (request.path !== "/v1/messages") return { text: "" };
       // A compile ask (or its re-ask) is the request's last user message; earlier turns of the session stay in its history.
       const compile = askedForCompile(textOf((request.body.messages ?? []).findLast((m) => m.role === "user")?.content));
@@ -37,17 +38,18 @@ async function raced(t, { harness = "claude-agent", split = false, waitMs, stop 
         return { text: "No workflow for this job." };
       }
       return { text: corrects(request) ? `The harbor code is ${CODE}.` : "UNKNOWN" };
-    },
+    }),
   });
   t.after(() => fake.close());
   const bound = waitMs === undefined ? {} : { AGENTRUN_LEARNING_ROUND_WAIT_MS: String(waitMs) };
   withEnv(t, { ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, ...bound }, ["AGENT_MODEL_BASE_URL", "AGENT_MODEL_STRONG", ...(waitMs === undefined ? ["AGENTRUN_LEARNING_ROUND_WAIT_MS"] : [])]);
   const { api } = await serve(t, { learning: "on", faux: undefined, ...(split ? { childRuns: {} } : {}) });
+  const tools = harness === "pi" ? [] : await compileTools(t, api);
   const prompt = "You are the harbor expert. Answer the user's question.";
   // compile_after 1: each round of the corrected run asks a compile turn (its first fails its checks, so the follow-up
   // round's is the one more a failed first compile gets).
   const body = () => {
-    const one = inline({ harness, version: "1.aaaaaaaaaaaaaaaa", prompt, tools: [] });
+    const one = inline({ harness, version: "1.aaaaaaaaaaaaaaaa", prompt, tools });
     return { ...one, definition: { ...one.definition, learning: { compile_after: 1 } } };
   };
 

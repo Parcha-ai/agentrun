@@ -15,12 +15,13 @@ import { gzipSync } from "node:zlib";
 import Ajv2020 from "ajv/dist/2020.js";
 import { checkUiAct, checkUiObserve, readBackOf, tarOf } from "@parcha/agentrun-computer";
 import { MODEL_KEYS } from "../dist/model.js";
-import { claimSeam, heldServer, letGoSeen, mcpClient, SANDBOX_HELLO } from "./computers-held-fixture.mjs";
+import { claimSeam, DESKTOP_HELLO, heldServer, letGoSeen, mcpClient, SANDBOX_HELLO } from "./computers-held-fixture.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
 const { computerTools, EXEC_MS, MAX_SHOT_BYTES } = await import("../dist/mcp-computers.js");
 const { HELD_CAP_WORDS, WALK } = await import("../dist/computers-held.js");
+const { runChannelCall } = await import("../dist/runner/computer-channel.js");
 
 const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_push", "computers_volumes", "computers_volume_delete", "computers_port", "computers_list", "computers_release", "computers_search", "computers_code"];
 const INIT = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } };
@@ -425,6 +426,55 @@ function shotServer(bytes, chunk) {
   return { reads, context: { call, origin: "http://serve.test", version: "0", requestId: "req_test" } };
 }
 
+test("computers_call shows common input.actions shapes in the listing and docs", () => {
+  const { description, docs } = tool("computers_call");
+  for (const words of [description, docs]) {
+    assert.match(words, /desktop input\.actions .*scroll.*dy:1,unit:"clicks".*phone.*tap.*swipe/i);
+    assert.match(words, /input\.actions .*click.*at: \[x, y\].*type.*text.*key.*keys.*scroll.*dy.*unit.*drag.*path/);
+  }
+});
+
+const actions = [{ type: "click", at: [10, 20] }, { type: "type", text: "hello" }];
+const inputBatch = (body) => tool("computers_call").run(
+  { id: "run-1", method: "input.actions", params: { actions } },
+  recording(() => answered(body)).context,
+);
+
+for (const index of [0, 1]) {
+  test(`computers_call reports an input.actions error at index ${index} with the completed count`, async () => {
+    const failed = { index, kind: "invalid", message: "invalid input" };
+    const body = { ok: true, value: { done: index, failed, note: "Check the screen" } };
+    const result = await inputBatch(body);
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.structuredContent, body);
+    assert.match(result.content[0].text, new RegExp(`index ${index}.*invalid input.*done: ${index}`));
+  });
+}
+
+test("computers_call cuts an oversized input.actions key error at 64 KiB", async () => {
+  const keys = ["x".repeat(80 << 10)];
+  const failed = { index: 1, kind: "invalid", message: `action 1: "${keys[0]}" is not a key` };
+  const body = { ok: true, value: { done: 0, failed } };
+  const result = await tool("computers_call").run(
+    { id: "run-1", method: "input.actions", params: { actions: [actions[0], { type: "key", keys }] } },
+    recording(() => answered(body)).context,
+  );
+  assert.equal(result.isError, true);
+  const text = result.content[0].text;
+  assert.equal(result.structuredContent.truncated, true);
+  assert.deepEqual(result.structuredContent, { truncated: true, text });
+  assert.equal(Buffer.byteLength(text.split("\n\n[cut at 64 KiB")[0]), 64 << 10);
+  assert.match(text, /"done":0.*"index":1.*"invalid"/);
+});
+
+test("computers_call returns a completed input.actions batch as JSON", async () => {
+  const body = { ok: true, value: { done: actions.length } };
+  const result = await inputBatch(body);
+  assert.ok(!result.isError);
+  assert.deepEqual(result.structuredContent, body);
+  assert.deepEqual(JSON.parse(result.content[0].text), body);
+});
+
 test("computers_call lists screen examples that pass the protocol checks", () => {
   const { description, docs } = tool("computers_call");
   for (const words of [description, docs]) {
@@ -488,6 +538,54 @@ test("computers_call: a screen shot whose data is not the PNG it says it is (a r
     assert.equal(result.isError, true, JSON.stringify(result));
     assert.ok(!result.content.some((one) => one.type === "image"), "no image block");
     assert.equal(result.structuredContent.error.code, "screen_unreadable", JSON.stringify(result.structuredContent));
+  }
+});
+
+for (const [where, childRuns] of [["in the runner", undefined], ["in a process of its own", {}]]) {
+  test(`a held desktop's programs open on the screen its hello names, its run ${where}: exec.run and process.start, over HTTP and the MCP tools, get that DISPLAY under the caller's own env`, { timeout: 240_000 }, async (t) => {
+    const seam = claimSeam(await scratch(t), { hello: { ...DESKTOP_HELLO, display: ":99" } });
+    const { server, mcp } = await onServer(t, { seam, childRuns });
+    const { id } = (await mcp.tool("computers_start", { kind: "desktop" })).structuredContent;
+    const argv = ["xdg-open", "https://example.com"];
+    const own = { DISPLAY: ":7", A: "x" };
+    /** The env the computer was sent with the one start `send` makes. */
+    const sent = async (send) => {
+      const [box] = seam.boxes;
+      box.clear();
+      await send();
+      const starts = box.calls.filter(([method]) => method === "exec.run" || method === "process.start");
+      assert.equal(starts.length, 1, JSON.stringify(box.calls));
+      return starts[0][1].env;
+    };
+    const http = (path, body) => async () => {
+      const answer = await server.api("POST", `/computers/held/${id}/${path}`, body);
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    };
+    const doors = {
+      "/call exec.run": (env) => http("call", { method: "exec.run", params: { argv, timeoutMs: 5_000, ...env } }),
+      "/call process.start": (env) => http("call", { method: "process.start", params: { argv, ...env } }),
+      "/exec": (env) => http("exec", { argv, ...env }),
+      "computers_call exec.run": (env) => () => mcp.tool("computers_call", { id, method: "exec.run", params: { argv, ...env } }),
+      "computers_call process.start": (env) => () => mcp.tool("computers_call", { id, method: "process.start", params: { argv, ...env } }),
+      computers_exec: (env) => () => mcp.tool("computers_exec", { id, argv, ...env }),
+    };
+    for (const [door, send] of Object.entries(doors)) {
+      assert.equal((await sent(send({})))?.DISPLAY, ":99", door);
+      const kept = await sent(send({ env: own }));
+      assert.deepEqual([kept.DISPLAY, kept.A], [":7", "x"], `${door}: the caller's env wins`);
+    }
+    await mcp.tool("computers_release", { id });
+  });
+}
+
+test("a computer whose hello names no display gets no DISPLAY: a sandbox's and a screenless computer's exec.run and process.start go as sent", async () => {
+  for (const method of ["exec.run", "process.start"]) {
+    for (const [kind, hello] of [["sandbox", SANDBOX_HELLO], ["desktop", DESKTOP_HELLO]]) {
+      const calls = [];
+      const client = { call: async (...args) => (calls.push(args), { ok: true, value: {} }) };
+      await runChannelCall({ kind, client, hello }, { method, params: { argv: ["true"] } }, AbortSignal.timeout(5_000));
+      assert.deepEqual(calls[0].slice(0, 2), [method, { argv: ["true"] }], `${kind} ${method}`);
+    }
   }
 });
 

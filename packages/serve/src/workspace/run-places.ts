@@ -30,8 +30,8 @@ export const placesBy = (agentId: string, runId: string, { mounts, copies }: Ret
   mounts ? placesOf(agentId, runId, mounts) : copies ? copiedPlaces(agentId, runId) : undefined;
 
 /** `places` where the computer holds them: one that mounts its folder, or one that copies it, as they say. */
-export const placesIn = (places: RunPlaces | undefined, mounted: { readonly check: { readonly sync?: boolean } } | undefined): RunPlaces | undefined =>
-  mounted !== undefined && (mounted.check.sync === true) === (places?.copied === true) ? places : undefined;
+export const placesIn = (places: RunPlaces | undefined, mounted: { readonly check: { readonly sync?: boolean; readonly packed?: true } } | undefined): RunPlaces | undefined =>
+  mounted !== undefined && !mounted.check.packed && (mounted.check.sync === true) === (places?.copied === true) ? places : undefined;
 
 export function placesOf(agentId: string, runId: string, mounts: Mounts): RunPlaces {
   const under = mountedKey(agentId, mounts);

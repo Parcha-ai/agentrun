@@ -11,11 +11,11 @@
 //   records).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { sessionSpendOf } from "@parcha/agentrun-kernel";
-import { agent, follow, journalOf, serve, withEnv } from "./support.mjs";
+import { agent, follow, journalOf, jsonLines, serve, withEnv } from "./support.mjs";
 
 const { wrappingUp, wrapUpTaken } = await import("../dist/wrap-up.js");
 
@@ -61,13 +61,7 @@ async function setup(t) {
   const release = join(process.env.TMPDIR ?? "/tmp", `faux-cap-fanout-${tag}.release`);
   withEnv(t, { FAUX_FANOUT_LOG: log, FAUX_FANOUT_RELEASE: release, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") }, ["AGENT_MODEL_STRONG", "AGENT_MODEL_FAST"]);
   const server = await serve(t, { faux: FAUX_FANOUT });
-  const lines = () => {
-    try {
-      return readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-    } catch {
-      return [];
-    }
-  };
+  const lines = () => jsonLines(log);
   const start = async (id, content, maxCostUsd) => {
     const made = await server.api("POST", "/agents", agent(id, { approvals: "never", tools: ["read", "subagent"] }));
     assert.equal(made.status, 201, JSON.stringify(made.body));

@@ -1,6 +1,7 @@
 // A run on a person's OpenCode Go plan (src/opencode-go.ts, src/harness-opencode/host/go.ts): the opencode harness's own
 // adapter as this server builds it (opencodeOf), the stand-in for `opencode serve`, and a fake Go over HTTP that speaks the
 // Responses API and the usage endpoint. The key is a made-up marker. No network beyond loopback, no OpenCode binary.
+import { wholeLines } from "./whole-lines.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -83,7 +84,7 @@ async function onGo(t, go, { model = GO_DEFAULT_MODEL, tools = [], refused = asy
   const ends = () => events.filter((event) => event.type === "turn_end");
   /** Every byte this session left in its directory, its log, its events and its bookings. */
   const left = () => [...readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => readFileSync(join(entry.parentPath, entry.name), "utf8")), JSON.stringify([lines, events, booked])].join("\n");
-  const started = () => readFileSync(trace, "utf8").split("\n").filter(Boolean).flatMap((line) => JSON.parse(line).started ?? []);
+  const started = () => wholeLines(readFileSync(trace, "utf8")).flatMap((line) => JSON.parse(line).started ?? []);
   return { session, open, booked, ends, left, started, options: () => options, turn: async (text, s = session) => (await s.send(text), s.turnEnd()) };
 }
 

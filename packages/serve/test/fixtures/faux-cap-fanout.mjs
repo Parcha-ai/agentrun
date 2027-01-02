@@ -9,6 +9,7 @@
 // then (logged `held` as it begins); "Read <n> times <path>" waits until 3 children are held, then reads <path> once a
 // turn until it has n results or a result is the wrap-up's refusal, and answers "Read <k> of <n>; refused <r>".
 // Each request is one JSON line in $FAUX_FANOUT_LOG (whether a child asked, the first line it was asked).
+import { wholeLines } from "../whole-lines.mjs";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 export const cost = { input: 0, output: 100, cacheRead: 0, cacheWrite: 0 };
@@ -24,11 +25,13 @@ const note = (line) => {
   if (file) appendFileSync(file, `${JSON.stringify(line)}\n`);
 };
 const logged = () => {
+  let text;
   try {
-    return readFileSync(process.env[LOG_ENV] ?? "", "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    text = readFileSync(process.env[LOG_ENV] ?? "", "utf8");
   } catch {
     return [];
   }
+  return wholeLines(text).map((line) => JSON.parse(line));
 };
 const sleep = (ms, signal) => new Promise((resolve) => {
   const timer = setTimeout(resolve, ms);

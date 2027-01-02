@@ -19,7 +19,7 @@ const { DATA_ENV } = await import("../dist/server-fs.js");
 const { openAsk } = await import("../dist/runner/loop/turn-messages.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
-const { RunFinal, STOPPED_WHILE_SENDING } = await import("../dist/store/store.js");
+const { RunFinal, STOPPED_WHILE_SENDING, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 after(closeOpenSessions);
 
@@ -139,7 +139,8 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
   const decide = async () => {
     if (answer === "cancel" || answer === "stop") return void (await sendCommand(server, RUN, { kind: answer, body: {} }));
     const ask = (await recordOf()).find((one) => one.kind === "agentrun.ask");
-    await sendCommand(server, RUN, { kind: answer, body: { approval: ask.data.callId } });
+    await sendCommand(server, RUN, { kind: answer === "approve, stop" ? "approve" : answer, body: { approval: ask.data.callId } });
+    if (answer === "approve, stop") await sendCommand(server, RUN, { kind: "stop", body: {} });
   };
   const look = async () => {
     const entries = await recordOf();
@@ -281,6 +282,12 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     assert.ok(still.wakes <= 2, `each message wakes once at most: ${JSON.stringify(still)}`);
     assert.deepEqual([then.end, then.ran, then.words, then.second, then.order, then.booked, then.held], ["ended", 1, 1, 1, true, then.sent, 0]);
   });
+  // The second message is sent once the run has rested on the first again, and the answer after it: at once, or when the
+  // run has rested once more.
+  for (const answer of ["approve", "deny", "stop"]) for (const atOnce of [false, true]) if (answer !== "approve" || atOnce) test(`approval, a second message once the run rests with the first, then ${answer}${atOnce ? " right behind it" : ""}: both are asked once, in order`, { timeout: 120_000 }, async (t) => {
+    const { then } = await restPlay(t, harness, { rest: "approval", when: "after", second: "rested", atOnce, answer });
+    assert.deepEqual([then.end, then.ran, then.words, then.second, then.order, then.booked, then.held, then.rows], ["ended", answer === "approve" ? 1 : 0, 1, 1, true, then.sent, 0, ["taken", "taken"]]);
+  });
   test("approval, given right behind a message: the call runs once and the message is asked once", { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", atOnce: true });
     assert.deepEqual([then.end, then.ran, then.words, then.booked, then.held, then.rows], ["ended", 1, 1, then.sent, 0, ["taken"]]);
@@ -293,14 +300,21 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", atOnce, answer: "stop" });
     assert.deepEqual([then.end, then.ran, then.words, then.marked, then.booked, then.held, then.rows], ["ended", 0, 1, 0, then.sent, 0, ["taken"]]);
   });
+  // A stop can overtake the message before the program takes it. Only a taken message travels with the next one.
+  function assertStoppedMessage(then, next = then) {
+    const taken = then.refused === null;
+    if (!taken) assert.ok([STOPPED_WHILE_SENDING, WITHDRAWN_BY_STOP].includes(then.refused), then.refused);
+    const first = taken ? "taken" : "named";
+    if (next !== then) assert.deepEqual(then.rows, [first]);
+    assert.deepEqual([next.end, next.sent, next.booked, next.held, next.second, next.rows], ["ended", 2, 2, 0, 1, [first, "taken"]]);
+    assert.deepEqual([next.words, next.marked], taken ? [1, 1] : [0, 0]);
+    if (taken) assert.ok(next.order, "the stopped message stands before the next one");
+  }
   // A question ends its turn: the message is the next one, and the stop is that turn's.
   for (const other of harness === "pi" ? [false, true] : [false]) test(`question, a stop right behind the message: the message stays stopped, and the next one's request${other ? ", from another runner," : ""} carries it, once, as stopped`, { timeout: 120_000 }, async (t) => {
     const { then, next } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop", other });
-    // A stop that overtakes the message on its way to the program refuses it, in words of its own: no request carries it.
-    const had = then.refused === STOPPED_WHILE_SENDING ? 0 : 1;
-    assert.deepEqual([then.end, then.sent, then.booked, then.held, then.rows], ["stopped", 1, 1, 0, [had ? "taken" : "named"]]);
-    assert.deepEqual([next.end, next.sent, next.booked, next.held, next.words, next.second, next.marked, next.rows.at(-1)], ["ended", 2, 2, 0, had, 1, had, "taken"]);
-    if (had) assert.ok(next.order, "the stopped message stands before the next one");
+    assert.deepEqual([then.end, then.sent, then.booked, then.held], ["stopped", 1, 1, 0]);
+    assertStoppedMessage(then, next);
   });
   if (harness === "pi") test("question, a stop right behind a message the store is slow to take: the message stays stopped, and the next one's request carries it, once, as stopped", { timeout: 120_000 }, async (t) => {
     const { then, next } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop", slow: true });
@@ -309,7 +323,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
   });
   if (harness === "pi") test("question, a stop right behind the message and another message right behind the stop: one request, the first as stopped and the second as it was sent", { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop", behind: true });
-    assert.deepEqual([then.end, then.sent, then.booked, then.held, then.words, then.second, then.order, then.marked, then.rows], ["ended", 2, 2, 0, 1, 1, true, 1, ["taken", "taken"]]);
+    assertStoppedMessage(then);
   });
   if (harness === "pi") for (const other of [false, true]) test(`question held in the run's claim, then a stop: the run was at rest, and the next message${other ? ", from another runner," : ""} is asked once`, { timeout: 120_000 }, async (t) => {
     const { then, next } = await restPlay(t, harness, { rest: "question", answer: "stop", inClaim: true, other });
@@ -325,6 +339,11 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
   for (const atOnce of [false, true]) test(`approval, the runner the message woke is lost, another message comes and a stop ${atOnce ? "right behind them" : "while both wait"}: the call never runs and each message is asked once`, { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", lost: true, atOnce, answer: "stop" });
     assert.deepEqual([then.end, then.ran, then.words, then.second, then.marked, then.booked, then.held, then.rows], ["ended", 0, 1, 1, 0, then.sent, 0, ["taken", "taken"]]);
+  });
+  test("approval, given and then a stop, both right behind two messages whose runner is lost: the call runs once at most, and each message is asked once", { timeout: 120_000 }, async (t) => {
+    const { then } = await restPlay(t, harness, { rest: "approval", when: "after", lost: true, atOnce: true, answer: "approve, stop" });
+    assert.ok(then.ran <= 1, `the call runs once at most: ${JSON.stringify(then)}`);
+    assert.deepEqual([then.end, then.words, then.second, then.booked, then.held, then.rows], ["ended", 1, 1, then.sent, 0, ["taken", "taken"]]);
   });
   for (const atOnce of [false, true]) test(`approval, the run cancelled ${atOnce ? "right behind the message" : "while a message waits"}: nothing is sent and the message is named`, { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", atOnce, answer: "cancel" });

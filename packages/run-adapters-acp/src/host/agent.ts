@@ -8,9 +8,9 @@
 //    its end is said by its exit status alone.
 //  - kill() ends its whole group; so does an abort of `signal`.
 import { spawn } from "node:child_process";
-import { Readable, Writable } from "node:stream";
+import { Readable } from "node:stream";
 import { client, ndJsonStream, type ClientConnection, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification } from "@agentclientprotocol/sdk";
-import { parentWatched, watchedEnv, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, watchedEnv, wellFormedJson, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { childEnv, confined, stopsHeld, type ConfineChild } from "./child.js";
 import { cutKeys, keysToCut } from "./key-cut.js";
 
@@ -129,7 +129,16 @@ export function startAgent(options: AgentProcessOptions): AgentProcess {
   const app = client({ name: "agentrun" })
     .onNotification("session/update", ({ params }) => options.onUpdate(params))
     .onRequest("session/request_permission", ({ params, signal }) => options.onPermission(params, signal));
-  const connection = app.connect(ndJsonStream(Writable.toWeb(child.stdin!) as WritableStream<Uint8Array>, Readable.toWeb(child.stdout!) as ReadableStream<Uint8Array>));
+  // ndJsonStream writes one complete UTF-8 JSON line per write, including its own protocol errors.
+  const output = new WritableStream<Uint8Array>({
+    write(line) {
+      const text = wellFormedJson(Buffer.from(line.buffer, line.byteOffset, line.byteLength).toString("utf8"));
+      return new Promise<void>((resolve, reject) => {
+        child.stdin!.write(text, (err) => err ? reject(err) : resolve());
+      });
+    },
+  });
+  const connection = app.connect(ndJsonStream(output, Readable.toWeb(child.stdout!) as ReadableStream<Uint8Array>));
   void exited.then(() =>
     connection.close(new Error(quiet
       ? `the agent's process ended (${end}); what it printed is kept nowhere`

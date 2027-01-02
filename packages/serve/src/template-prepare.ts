@@ -1,14 +1,15 @@
 import { defaultToolsAt } from "./agent-edits.js";
 import type { AgentEntry } from "./agents-store.js";
 import { apiOnlyTriggerSkipped } from "./api-only.js";
+import { computerMoved, defaultSandboxRefused, setByAnEdit, wantsSandbox } from "./default-sandbox.js";
 import { RUN_KEYS_ENV } from "./env-switch.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 import { MONID_KEY_ENV } from "./monid.js";
-import { NEW_AGENT_TOOLS } from "./place.js";
+import { NEW_AGENT_TOOLS, type RunnerShell } from "./place.js";
 import { runKeysTriggerSkipped } from "./run-keys.js";
 import { NOT_SET_UP } from "./runnable.js";
-import type { TemplatePackage, TriggerRow } from "./store/index.js";
+import type { RevisionRow, TemplatePackage, TriggerRow } from "./store/index.js";
 import {
   appliedChoices, applyBodyOf, type choiceUnrunnable, compiled, COMPUTER_FIX, feedLeftEmpty, grantFix,
   madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, type ModelChoice, NOT_GRANTED, onServerName,
@@ -17,8 +18,9 @@ import {
 } from "./templates.js";
 import { permissionFrom } from "./tool-gate.js";
 import { TOOL_FIELDS } from "./tool-keys.js";
-import { mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
+import { isMcpName, mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
 import type { ToolSettingsOverStore } from "./tool-settings-store.js";
+import { grantedTools } from "./tools.js";
 import type { Source } from "./trigger-adapter.js";
 import type { TriggerClock } from "./triggers.js";
 import { isObject, type Json } from "./validate.js";
@@ -53,6 +55,10 @@ interface PrepareDeps {
   hasKey(name: string): boolean;
   savedSources(workspace: string | null | undefined): SavedSource[];
   shellHere(wants: { sandbox: boolean }): Promise<ShellHere>;
+  /** What the sandbox provider a host names (`default_sandbox`) gives an agent here (default-sandbox.ts namedShell). */
+  shellNamed(provider: string, options: { workspace: string | null; agent?: string }): Promise<ShellHere & { offered: boolean }>;
+  runnerShellNow(): Promise<RunnerShell>;
+  revisionsOf(id: string): Promise<RevisionRow[]>;
   checkChoice(choice: ModelChoice): ReturnType<typeof choiceUnrunnable>;
   pickModel(model: Package["model"], harness: string): ReturnType<typeof packageModel>;
   pickTiers(model: Package["model"], harness: string, own?: string): ReturnType<typeof packageTiers>;
@@ -76,7 +82,7 @@ interface PrepareDeps {
 /** Both dry runs and commits prepare the package against the current host settings. */
 export function templatePreparation({
   needAgent, triggersOf, agentWorkspace, loginNow, refuseHarness, packageHarness, hasKey, savedSources,
-  shellHere, checkChoice, pickModel, pickTiers, fallbackPlace, settings, hasApprovers,
+  shellHere, shellNamed, runnerShellNow, revisionsOf, checkChoice, pickModel, pickTiers, fallbackPlace, settings, hasApprovers,
   templateDeps, options, hasLaunchHook, MAX_BODY, givesSecret, resentSource, digestOf,
 }: PrepareDeps) {
   const reconcileTriggers: ReconcileTriggers = ({ pkg, made, had, emptyFeeds, hostless, unmade }) => {
@@ -154,7 +160,7 @@ export function templatePreparation({
    *  (applyBodyOf), the agent agent_id names, the keys and MCP servers, the computer, the model, the agent and triggers it
    *  makes and how they meet the agent's, every refusal but the keys' and MCP servers' (which the plan lists). */
   async function prepareApply(template: Package, body: Json, { plan }: { plan: boolean }) {
-    const { parameters, grants: asked, servers: picks, model: override, choice, approvals, agentId, revision: expected, sha } = applyBodyOf(template, body);
+    const { parameters, grants: asked, servers: picks, model: override, choice, approvals, agentId, revision: expected, sha, defaultSandbox } = applyBodyOf(template, body);
     // The package the caller read (its sha): another stored under this id since (an upload of the same name) is not what
     // they planned or confirmed.
     if (sha !== undefined && (template.origin?.sha ?? null) !== sha) throw new ApiError("precondition_failed", `The ${template.name} template stored here is not the package of sha ${sha} (another was stored under ${template.id} since): nothing was changed. Read it again (GET /templates), then apply.`);
@@ -227,9 +233,21 @@ export function templatePreparation({
     // The package's computer list: the first entry this server meets now (templates.ts pickComputer), written as the
     // agent's computer; a fallback, or a shell tool that computer does not run, said under `computer`. A list none of
     // whose entries is met (a shell alone, where there is none) refuses the apply: nothing is made.
-    const pick = pickComputer(pkg, await shellHere({ sandbox: Boolean(pkg.needs) }));
+    // With a default sandbox (default-sandbox.ts), a package that asks for a shell or a sandbox takes that provider's, by
+    // its list or, having none, as one of [shell]; an update of one with no list leaves a computer an edit set.
+    // With neither list and no granted MCP tools, updateDefinition gives an agentic revision the tools of its current place.
+    const current = onto?.revision;
+    const inherited = !pkg.computer && pkg.tools === undefined && grants.length === 0 && current?.kind === "agentic" && isObject(current.body)
+      ? defaultToolsAt(current.body.place) : undefined;
+    const asks = defaultSandbox !== undefined && wantsSandbox(inherited ? { ...pkg, tools: [...inherited] } : pkg, await runnerShellNow());
+    const keepsOwn = asks && !pkg.computer && onto !== undefined && setByAnEdit(onto.revision, await revisionsOf(onto.agent.id));
+    const named = asks && !keepsOwn ? await shellNamed(defaultSandbox, { workspace: workspace ?? null, ...(onto ? { agent: onto.agent.id } : {}) }) : undefined;
+    if (named && "none" in named) throw defaultSandboxRefused(pkg, defaultSandbox!, named);
+    const pick = named ? pickComputer({ ...pkg, computer: pkg.computer ?? ["shell"] }, named) : pickComputer(pkg, await shellHere({ sandbox: Boolean(pkg.needs) }));
     if (pick && "refused" in pick) throw new ApiError("agent_not_runnable", pick.refused, { fields: [{ field: "computer", reason: NOT_SET_UP, message: pick.refused, fix: pick.fix ?? COMPUTER_FIX }] });
     const computerWarnings: InputIssue[] = pick?.note ? [{ field: "computer", reason: pick.entry === "none" ? NOT_SET_UP : "not_an_option", message: pick.note }] : [];
+    if (onto && keepsOwn) computerWarnings.push(...computerMoved(onto.revision));
+    else if (onto && named && pick) computerWarnings.push(...computerMoved(onto.revision, pick.computer));
     // An MCP server the package can do without is skipped, and said: its tools are not granted.
     const skipped: InputIssue[] = unsaved.map((need) => ({ field: `mcp.${need.toolkit}`, reason: NOT_SET_UP, message: `No saved MCP server is ${mcpNeedName(need)}, so the agent was made without its tools (${need.tools.join(", ")}).`, fix: mcpSetUp(need) }));
     // A model choice the owner picked is its model on its harness, or a refusal naming the model: never the tier's model
@@ -270,6 +288,13 @@ export function templatePreparation({
     // step of a workflow waits for a person either (runnable.ts), so a workflow package's ticks are allowed the same way.
     const allowTicks = chosenApprovals !== "never" && (pkg.workflow || !(await hasApprovers())) ? grants.filter((tool) => !denied.includes(tool)) : [];
     const made = compiled(pkg, parameters, { ...(harness ? { harness } : {}), ...(model ? { model } : {}), ...(tiers.modelTiers ? { modelTiers: tiers.modelTiers } : {}), mcp: saved, defaultTools, grants, allowTicks, ...(chosenApprovals ? { approvals: chosenApprovals } : {}), ...(pick ? { computer: pick } : {}) }, templateDeps);
+    if (pkg.workflow) {
+      // Inspect the filled workflow on its mapped servers. Only the owner's ticks put MCP tools on the agent.
+      const definition = made.agent.definition as Json;
+      // If a parameter makes the workflow unreadable, leave tools unset for saveRefusals to report the field.
+      const tools = await grantedTools({ kind: "workflow", workflow: definition.workflow, tools: pkg.tools ?? [] }).catch(() => undefined);
+      if (tools) definition.tools = tools.filter((tool) => !isMcpName(tool) || grants.includes(tool));
+    }
     // Every trigger is checked as POST /triggers checks it, its parameters filled, before anything is made: a schedule
     // from a parameter that does not read, or a date that has passed, refuses the apply (422 under triggers.<i>). "Passed"
     // by the triggers' own clock, the one POST /triggers checks by and they fire by (a template eval case's `now`).
@@ -316,7 +341,7 @@ export function templatePreparation({
     const origin: TemplatePackage = { id: pkg.id, version: pkg.version, sha: pkg.origin?.sha ?? null, parameters_digest: digest, secrets: declared };
     // A package that names no tools and no computer list makes the agent a create that names no tools makes (createAgentOf),
     // whatever its grants compiled to: it would get Docker's box, and is refused where there is none (noPlaceOf).
-    const toolsUnnamed = pkg.tools === undefined && !pick;
+    const toolsUnnamed = !pkg.workflow && pkg.tools === undefined && !pick;
     return { pkg, onto, workspace, missing, unsaved, saved, mapped, grants, pick, toolsUnnamed, made, emptyFeeds, hostless, unmade, hadByName, remade, resent, removing, digest, origin, mcpTools, grantWarnings, grantFixFor, warned: [...keyWarnings, ...skipped, ...grantWarnings, ...kept, ...modelWarnings, ...computerWarnings] };
   }
 

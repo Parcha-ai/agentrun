@@ -570,3 +570,35 @@ test("a file not saved at the copy before the look-back is said by the final syn
     assert.deepEqual([(await root.said()).length, lines.length], [said, said]);
   }
 });
+
+for (const mode of ["left", "threw", "silent", "close"]) test("the cancel pack keeps its time when ending programs: " + mode, { timeout: 16_000 }, async t => {
+  const lines = [], order = [], hooks = [];
+  const one = computer(() => { order.push("pack"); return { ok: true, value: undefined }; });
+  one.quietBeforePack = async () => {
+    order.push("quiet");
+    if (mode === "silent") return new Promise(() => {});
+    if (mode === "threw") throw new Error("private-program");
+    return false;
+  };
+  const [left, right] = duplexPair();
+  const [runner, child] = [new Channel(left), new Channel(right)];
+  t.after(() => { child.close(); runner.close(); });
+  runner.expose("held", async () => one);
+  const here = await computerHere(await child.call("held", "computer", []));
+  registerComputerRelease({ beforeRelease: hook => hooks.push(hook), beforeJobEnd() {}, releaseCut() {}, settle() {} },
+    here, told(lines), async () => { order.push("background"); });
+  let held = 0;
+  const began = performance.now();
+  for (const hook of hooks) await hook({}, { ending: true, cancelled: true, extend: ms => held += ms,
+    left: () => mode === "close" ? FINAL_SYNC_MAX_MS : Infinity });
+  assert.deepEqual(order, mode === "close" ? ["pack"] : ["background", "quiet", "pack"]);
+  assert.equal(lines.length, mode === "close" ? 0 : 1);
+  if (lines.length) {
+    assert.match(lines[0], /run run-final/);
+    assert.doesNotMatch(lines[0], /private-program/);
+  }
+  if (mode === "silent") {
+    assert.ok(held >= 10_000 && held <= 10_500);
+    assert.ok(performance.now() - began < 12_000);
+  }
+});

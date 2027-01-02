@@ -62,6 +62,45 @@ describe("the page of a run that leads a team", () => {
     const [id, text, , askedAt] = sendMessage.mock.calls[0]!;
     expect([id, text, askedAt]).toEqual(["run-refund-copy", "Only the amount", (t.asks.pending as { asked_at: string }).asked_at]);
   });
+  const archivedLead: Run = { ...t.lead, status: "input_required", state: "waiting", pending: t.asks.pending, archived_at: t.lead.created_at };
+  describe.each([undefined, "run", "agent", "both"] as const)("lead archived with %s", (source) => {
+    it.each([false, true])("shows a plain question with one archive explanation, worker open %s", async (opened) => {
+      await page({ ...archivedLead, ...(source && { archived_with: source }) }, [t.working]);
+      const worker = await tile("cart-totals");
+      if (opened) await press(worker.querySelector("[data-open-worker]")!);
+      const card = document.querySelector('[aria-label="The lead needs you"]')!;
+      expect(card.textContent).toContain("The lead needs you");
+      expect(card.textContent).toContain(QUESTION);
+      const agent = source === "agent" || source === "both";
+      const answer = agent ? "Its agent is archived. Unarchive the agent to answer." : "It is archived. Unarchive it to answer.";
+      const write = agent ? "Its agent is archived. Unarchive the agent to write to it." : "It is archived and takes no message.";
+      expect(document.body.textContent!.split(answer)).toHaveLength(opened ? 2 : 1);
+      expect(document.body.textContent!.split(write)).toHaveLength(opened ? 1 : 2);
+      if (opened) expect(card.textContent).toContain(QUESTION + answer);
+      if (agent && opened) expect(card.querySelector("a")?.getAttribute("href")).toBe("#/agents/tech-lead");
+      expect(card.classList).toContain("border");
+      expect(card.classList).toContain("bg-card");
+      expect(card.classList).toContain("text-card-foreground");
+      expect(card.className).not.toContain("primary");
+    });
+  });
+
+  it("keeps an archived lead's approval orange with both actions", async () => {
+    const pending = { kind: "approval" as const, id: "ap1", tool: "bash", call_id: "call1", args_preview: "{}", requested_at: t.lead.created_at };
+    await page({ ...archivedLead, pending, archived_with: "agent" }, [t.working]);
+    const card = await until(() => document.querySelector('[aria-label="The lead needs you"]'));
+    expect(card.classList).toContain("bg-primary");
+    for (const label of ["Allow once", "Deny"]) expect(button(label, card)).toBeDefined();
+  });
+
+  it("keeps an archived worker's question on its orange tile without archive instructions", async () => {
+    await page(t.lead, [{ ...t.asks, archived_at: t.asks.created_at }]);
+    const worker = await tile("refund-copy");
+    expect(worker.textContent).toContain(QUESTION);
+    expect(worker.classList).toContain("bg-primary");
+    expect(worker.textContent).not.toMatch(/Unarchive|is archived/);
+  });
+
   it("shows an archived lead's question with no field to answer it in", async () => {
     const lead = { ...t.lead, status: "input_required", state: "waiting", pending: t.asks.pending } as Run;
     const card = () => until(() => document.querySelector('[aria-label="The lead needs you"]'));

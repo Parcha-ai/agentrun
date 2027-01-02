@@ -155,7 +155,7 @@ test("an allowed call its runner has not taken: nobody is waited on, every sende
     const view = await at.view();
     return { status: view.status, pending: view.pending ?? null, listed: await at.listed(), waiting: await waitingWorkers(at.store(), at.lead), inList: await inList() };
   };
-  const inList = async () => (await at.api("GET", "/runs?agent_id=w1")).body.runs.find((one) => one.run_id === at.run)?.status;
+  const inList = async () => (await at.api("GET", "/runs?agent=w1")).body.runs.find((one) => one.run_id === at.run)?.status;
   const before = await read();
   const trigger = await at.trigger("word from the trigger");
   const team = await at.team("word from the lead");

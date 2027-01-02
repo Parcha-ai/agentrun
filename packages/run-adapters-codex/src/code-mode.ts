@@ -114,7 +114,7 @@ export interface CodeModeDeps {
   hostFailed?(text: string, exec?: string, silent?: boolean): void;
   /** False: the host's silence is not timed, and only what Codex answers tells `hostFailed`. */
   timed?: false;
-  /** When the invocation ends (the harness's deadline): a script's wait is not bounded past it. */
+  /** When the drive must have let go, where its host names it: a script's wait is not bounded past it. */
   deadline?: number;
   /** What the host's silence is timed on (CodexHarnessOptions.clock). Default the real clock. */
   clock?: SilenceClock;
@@ -127,6 +127,9 @@ export interface SilenceClock {
   setTimeout(fire: () => void, ms: number): unknown;
   clearTimeout(timer: unknown): void;
 }
+
+/** The longest a timer waits: Node fires one set past this at once. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /** The real clock. Its timer is unref'd: a host's silence never holds the process open. */
 export const REAL_CLOCK: SilenceClock = {
@@ -320,7 +323,8 @@ export function codeMode(deps: CodeModeDeps) {
     silence = undefined;
     if (!awaited || nestedLive > 0 || !deps.hostFailed || deps.timed === false) return;
     const left = deps.deadline === undefined ? Infinity : Math.max(0, deps.deadline - clock.now());
-    const ms = Math.min(awaited.yieldMs, left) + HOST_SILENCE_MS;
+    // The model names the yield, as long as it likes.
+    const ms = Math.min(Math.min(awaited.yieldMs, left) + HOST_SILENCE_MS, MAX_TIMER_MS);
     const { exec } = awaited;
     silence = clock.setTimeout(() => {
       silence = undefined;

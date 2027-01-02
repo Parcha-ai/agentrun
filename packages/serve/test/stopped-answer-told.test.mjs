@@ -5,18 +5,23 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test as onEither } from "node:test";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { WebSocket } from "ws";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
-import { raw } from "./store-target.mjs";
+import { SUBJECTS as HELD, storeOf } from "./stop-after-message-support.mjs";
+import { serverStoreOnTarget, sqliteAdapterTests } from "./store-target.mjs";
 import { agent, journalOf, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { runFolder } from "../dist/workspace/index.js";
+import { turnStoppedByPerson } from "../dist/runner/loop/cli-record.js";
 import { cliStoppedAnswer, computerNoteRow, piStoppedAnswer } from "../dist/runner/loop/computer-notes.js";
 import { COMPUTER_NOTE, HOST_PHASE, REQUEST_STARTED } from "../dist/timeline/index.js";
 import { HELD_FOR_CLIENTS, HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 
+/** The rows that read the run's journal from the store's file. Those on a host's stop run on either store. */
+const test = sqliteAdapterTests(onEither, "the run's journal read from the store's file");
 const KEY = `not-a-secret-${"gateway"}`;
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"];
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -49,6 +54,15 @@ test("only the last stopped answer counts, and a turn that ended any other way a
   const row = computerNoteRow(told);
   assert.equal(read(...turn("one"), [row.kind, row.data]), undefined, "said once");
   assert.equal(row.data.words, undefined, "the row holds no words for the Timeline");
+});
+
+onEither("a turn's end that a stop wrote is left alone, and the note names a person only where one sent it", () => {
+  for (const [marks, words] of [[{ byPerson: true }, NOTE], [{ byPerson: true, byOthers: true }, NOBODYS_NOTE]]) {
+    const entries = entriesOfKinds(turn("one", { status: "interrupted", ...marks })).map((entry) => ({ ...entry, conversationId: ROOT_CONVERSATION_ID }));
+    assert.equal(turnStoppedByPerson(entries), true, words);
+    const note = cliStoppedAnswer(entries, asItIs);
+    assert.deepEqual([quoted(note), [NOTE, NOBODYS_NOTE].filter((some) => note.words.includes(some))], ["one", [words]]);
+  }
 });
 
 test("a stopped answer is redacted whole before it is shortened, and never cut through a surrogate pair", () => {
@@ -124,6 +138,7 @@ test("pi's: with no answer cut, what a person stopped is read from the stopped t
     ["a cut call", [message, asked, said("toolUse", ""), result(), result("aborted"), over], undefined],
     ["a finished answer", [message, asked, said("stop", "Done."), over], undefined],
     ["said already", [message, asked, over, [COMPUTER_NOTE, { answer: 1 }]], undefined],
+    ["said with the stop's row, an end behind it", [message, over, [...stop, [{ role: "user", content: [{ type: "text", text: UNWORKED }] }]], over], undefined],
     ["a turn that failed", [message, asked, [KINDS.turnEnd, { status: "failed" }]], undefined],
     ["a run that ended", [message, asked, [KINDS.end, {}]], undefined],
   ]) {
@@ -173,7 +188,7 @@ async function gatewayFor(t) {
 }
 
 async function loseClaim(data, id) {
-  const db = await raw(join(data, "store.sqlite"));
+  const db = await storeOf(data);
   await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
   await db.close();
 }
@@ -229,12 +244,7 @@ const SUBJECTS = {
     },
     agent: { harness: "codex" },
     // This checkout's version is under the floor of a client's messages: its runner's row says a release's.
-    served: async ({ data }) => {
-      const db = await raw(join(data, "store.sqlite"));
-      const set = "BEGIN UPDATE runners SET version = '0.1.0-beta.570' WHERE runner = NEW.runner; END";
-      await db.exec(`CREATE TRIGGER released_put AFTER INSERT ON runners ${set}; CREATE TRIGGER released_beat AFTER UPDATE OF version ON runners ${set}; UPDATE runners SET version = '0.1.0-beta.570';`);
-      await db.close();
-    },
+    served: HELD.Codex.served,
     join: async (client) => {
       let next = 0;
       const ask = async (method, params) => {
@@ -272,13 +282,15 @@ const SUBJECTS = {
   },
 };
 
-const NOTE = "stopped your answer";
+const NOTE = "the person stopped your answer";
+const NOBODYS_NOTE = "your answer was stopped while you were writing it";
 const UNWORKED = "(The message above was stopped before any work on it began.)";
 const STOPPED_WORK = "(The person stopped the work above here.)";
 const count = (text, words) => text.split(words).length - 1;
 
 /** A run of `subject` started blank with its terminal joined. */
 async function talking(t, subject, more = {}) {
+  await serverStoreOnTarget();
   const model = await gatewayFor(t);
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ...(await subject.env(model, t)) }, NAMES);
   const own = subject.server?.();
@@ -323,14 +335,15 @@ async function talking(t, subject, more = {}) {
       return request;
     },
     /** `words` sent, its answer left to stream, and stopped: by the terminal's Esc, or by the run's stop, a person's or
-     *  its host's own. */
+     *  its host's own (`run`, the stop's body). */
     async stopped(words, { run: stopRun = false } = {}) {
       assert.equal(await talk.say(words), undefined);
       await until(async () => (await askedWith(words)).length > 0, `the model asked ${words}`, 120_000);
       // The words are on their way to the session: what a client is sent of them differs by harness.
       await pause(2_000);
       if (stopRun) {
-        assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
+        if (stopRun === true) assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
+        else await server.store.command(id, { kind: "stop", body: stopRun });
         await until(async () => (await state()).pending?.kind === "stopped", "the run stopped", 90_000);
       } else {
         await talk.stop();
@@ -347,18 +360,18 @@ const placeOf = (body, words) => itemsOf(body).flatMap((item, at) => (textOf(ite
 const wordsAt = (body, words) => placeOf(body, words).at(-1);
 
 /** `next`'s request holds the stopped answer once, beside the person's words; `after`'s holds it at the same place. */
-function toldOnce(next, after, own) {
+function toldOnce(next, after, own, told = NOTE) {
   for (const [where, body] of [["the next request", next], ["the request after", after]]) {
     const whole = JSON.stringify(body);
-    assert.deepEqual([count(whole, FIRST), count(whole, SECOND), count(whole, NOTE)], [1, 1, 1], `${where} holds the stopped answer once: ${whole.slice(-3_000)}`);
+    assert.deepEqual([FIRST, SECOND, NOTE, NOBODYS_NOTE].map((words) => count(whole, words)), [1, 1, told === NOTE ? 1 : 0, told === NOTE ? 0 : 1], `${where} holds the stopped answer once: ${whole.slice(-3_000)}`);
     // The person stopped it: no process was lost, and the agent is not to carry on with what was stopped.
     assert.equal(count(whole, "[Recovery]"), 0, `${where} tells of no lost process`);
     assert.equal(count(whole, UNWORKED), 0, `${where} has its own note alone`);
   }
-  const [note] = placeOf(next, NOTE);
+  const [note] = placeOf(next, told);
   assert.deepEqual(placeOf(next, FIRST), [note], "the words are in the note");
   assert.ok(wordsAt(next, own) - note >= 0 && wordsAt(next, own) - note <= 1, `beside the person's words: the note at ${note}, the words at ${wordsAt(next, own)}`);
-  assert.deepEqual(placeOf(after, NOTE), [note], "at the same place, never said again");
+  assert.deepEqual(placeOf(after, told), [note], "at the same place, never said again");
 }
 
 for (const [name, subject] of Object.entries(SUBJECTS)) {
@@ -515,15 +528,17 @@ test("pi: a message sent with the stop is not told as stopped", { timeout: 300_0
   texts.forEach((text, at) => text === UNWORKED && assert.match(texts[at - 1], /think first/));
 });
 
-for (const [who, body] of [["its host's stop", { by_host: true }], ["its host's pause", { pause: "question" }], ["its lead's stop", { by_team: true }]]) {
-  test(`pi: ${who} is told as no person's`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
-    const talk = await talking(t, SUBJECTS.pi);
+for (const name of ["pi", "Codex"]) for (const [who, body] of [["its host's stop", { by_host: true }], ["its host's pause", { pause: "question" }], ["its lead's stop", { by_team: true }]]) {
+  test(`${name}: ${who} is told as no person's, and the message under way is still to be answered`, { timeout: 300_000, skip: SUBJECTS[name].skip }, async (t) => {
+    const talk = await talking(t, SUBJECTS[name]);
     assert.equal(await talk.say("think first"), undefined);
     await until(async () => (await talk.askedWith("think first")).length > 0, "the model asked");
     await pause(1_000);
     await talk.server.store.command(talk.id, { kind: "stop", body });
     await until(() => journalOf(talk.server.data, talk.id).some(runEnd), "the run stopped");
-    assert.deepEqual(untold(await talk.turn("and now?", { api: true })), [0, 0, 0]);
+    const request = await talk.turn("and now?", { api: true });
+    assert.deepEqual(untold(request), [0, 0, 0]);
+    assert.deepEqual(itemsOf(request).map(textOf).filter(Boolean).slice(-2), ["think first", "and now?"]);
   });
 }
 
@@ -583,6 +598,53 @@ for (const [where, holds] of [
       toldOnce(next, await talk.turn("thank you", { api: true }), "go on from there");
       assert.deepEqual(ended.filter(answerNote).map((entry) => entry.data.answer), [before.find(cutAnswer).id]);
     }
+  });
+}
+
+for (const [name, subject] of Object.entries(SUBJECTS)) {
+  const HOSTS = { by_host: true };
+  const journal = async (talk) => {
+    const db = await storeOf(talk.server.data);
+    const entries = await db.all("SELECT record FROM pi_entries WHERE run_id = ? ORDER BY id", talk.id);
+    await db.close();
+    return entries.map(({ record }) => (typeof record === "string" ? JSON.parse(record) : record));
+  };
+  /** How the run's record says its cut turn ended: pi's own record says it, with no such row. */
+  const cutTurns = async (talk) => (await journal(talk)).filter(({ kind, data }) => kind === KINDS.turnEnd && data.status === "interrupted").map(({ data }) => [data.byPerson, data.byOthers]);
+
+  onEither(`${name}: an answer its host's stop cut is told once, naming no person`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+    const talk = await talking(t, subject);
+    await talk.stopped("tell the story", { run: HOSTS });
+    if (name !== "pi") assert.deepEqual(await cutTurns(talk), [[true, true]]);
+    const next = await talk.turn("go on from there", { api: true });
+    toldOnce(next, await talk.turn("thank you", { api: true }), "go on from there", NOBODYS_NOTE);
+  });
+
+  onEither(`${name}: a turn its host stopped is not asked again under another runner, and its answer is told the same`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+    let [talk, takeover, stopping] = [];
+    talk = await talking(t, subject, {
+      failJournalCommit: (_n, batches) => {
+        if (!stopping || takeover || !batches.flat().some((write) => write.type === "entry" && runEnd(write.value))) return;
+        // Kill synchronously, before this commit can land. The replacement waits for the claim to expire.
+        takeover = talk.takeOver();
+        return new Error("runner lost at the journal write");
+      },
+    });
+    const { data, store } = talk.server;
+    assert.equal(await talk.say("tell the story"), undefined);
+    await until(async () => (await talk.askedWith("tell the story")).length > 0, "the model asked");
+    await pause(2_000);
+    stopping = true;
+    await store.command(talk.id, { kind: "stop", body: HOSTS });
+    await until(() => takeover !== undefined, "the first runner lost");
+    assert.equal((await journal(talk)).some(runEnd), false);
+    await takeover;
+    await loseClaim(data, talk.id);
+    await until(async () => (await journal(talk)).some(runEnd), "the next runner ended the stopped run", 120_000);
+    if (name !== "pi") assert.deepEqual(await cutTurns(talk), [[true, true]]);
+    const next = await talk.turn("go on from there", { api: true });
+    assert.equal((await talk.askedWith("tell the story")).length, 1, "the stopped turn is not asked again");
+    toldOnce(next, await talk.turn("thank you", { api: true }), "go on from there", NOBODYS_NOTE);
   });
 }
 

@@ -9,12 +9,14 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { givePlace, holdsPlace } from "../dist/given-place.js";
 import { givenUntold } from "../dist/given-untold.js";
-import { pointerHash, saveSignIn } from "../dist/sign-ins-store.js";
+import { offlineBrowserbase } from "./fixtures/offline-browserbase.mjs";
+import { calls as vendorCalls } from "./fixtures/faux-vendor-api.mjs";
+import { pointerHash, savedSignIns, saveSignIn } from "../dist/sign-ins-store.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
-import { startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
+import { fromAgent, startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
 import { teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
@@ -23,9 +25,10 @@ import { isMessageRow } from "../dist/timeline/index.js";
 import { fakeDesktopProvider } from "./computer-live-support.mjs";
 import { agentOf, box } from "./revision-move-support.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
+import { personText } from "./fixtures/faux-model.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { runEntries } from "./goes-on-support.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
 import { TOLD_AT_NEXT_OPENING } from "../dist/store/store.js";
@@ -106,7 +109,7 @@ async function teamed(t, { env = {}, options: more = {}, agents: own = {} } = {}
     stands: (name, state) => until(async () => (await one.state(name)) === state, 60_000, `${name} ${state}`),
     /** The person's messages of run `run`, as its timeline shows them. */
     messages: async (run) => (await api("GET", `/runs/${run}/timeline`)).body.rows.filter(isMessageRow).map((row) => row.text ?? row.summary),
-    log: () => readFileSync(log, "utf8").split("\n").filter(Boolean).map(JSON.parse),
+    log: () => wholeLines(readFileSync(log, "utf8")).map(JSON.parse),
     say: async (content, run = lead) => {
       const sent = await api("POST", `/runs/${run}/messages`, { content });
       assert.equal(sent.status, 202, JSON.stringify(sent.body));
@@ -125,11 +128,57 @@ async function teamed(t, { env = {}, options: more = {}, agents: own = {} } = {}
   return one;
 }
 
+const senderLine = `${fromAgent("lead")}\n\n`;
+const atLimit = "😀" + "x".repeat(20_000 - senderLine.length - 2);
+
+test("a message to a worker delivers exactly 20000 characters including the sender", { timeout: 180_000 }, async (t) => {
+  const one = await teamed(t);
+  const run = await one.worker("reader");
+  await one.is(run);
+  assert.deepEqual(await one.call({ action: "message", name: "reader", content: atLimit }), { sent: "reader" });
+  await until(async () => {
+    await one.tick();
+    const entries = await runEntries(one.store(), run);
+    return entries.some(({ model }) => model?.some((part) => part.role === "user" && personText(part).includes(senderLine + atLimit)));
+  }, 60_000, "the worker receives the whole text");
+});
+
+test("a message to a worker refuses 20001 characters before counting the message", async (t) => {
+  const one = await teamed(t);
+  await one.is(await one.worker("reader"));
+  const snapshot = async () => {
+    const rows = await one.store().triggers.all();
+    return {
+      ids: rows.map((row) => row.id).sort(),
+      starts: rows.filter((row) => row.target.kind === "start_run").length,
+      messages: rows.filter((row) => row.target.kind === "message_run").length,
+      workers: (await one.workers()).length,
+    };
+  };
+  const before = await snapshot();
+  const error = await one.call({ action: "message", name: "reader", content: atLimit + " " });
+  assert.match(error, /20000/);
+  assert.match(error, /20001/);
+  assert.match(error, /shorter|two messages/i);
+  assert.deepEqual(await snapshot(), before);
+});
+
+test("a worker's letter to its lead arrives whole above 20000 characters", async (t) => {
+  const one = await teamed(t);
+  const content = `Report: ${"x".repeat(20_000)} done.`;
+  const worker = await one.worker("writer", calls([team({ action: "message", to: "lead", content })]));
+  await one.is(worker);
+  // The lead reads successful letters from the journal before bounding the preview in its tool answer.
+  assert.deepEqual(saidIn(await runEntries(one.store(), worker)).letters, [content]);
+  const read = await one.call({ action: "read", name: "writer" });
+  assert.match(read.letters[0], /^Report: /);
+});
+
 // The server's two numbers: AGENTRUN_TEAM_OPEN and AGENTRUN_TEAM_STARTS.
 
 /** The sha256 of the tool's summary and description under the usual numbers. */
 const USUAL_SUMMARY = "ea84ef1f8e2f450cbdc26a4500e1d7faf329dcf0ed79698516c0c0231ad8e369";
-const USUAL_DESCRIPTION = "68840a37806a35af2f4fe08baf05779f5d7a558d00960788c160a7296de62cac";
+const USUAL_DESCRIPTION = "e01a0478c2b72f63c3647881cd9c2a4e5b73e9947292ff4274e7ac1aab14d54e";
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 const set = (open, starts) => ({ AGENTRUN_TEAM_OPEN: open, AGENTRUN_TEAM_STARTS: starts });
 const summaryOf = async (one) => (await one.api("GET", "/capabilities")).body.tools.find((tool) => tool.name === "team").summary;
@@ -152,6 +201,7 @@ test("a server set to 7 open and 9 starts holds a lead to them, in its refusals 
   assert.match(summary, /At most 7 at once, 9 in all and 90 messages\.$/);
   const text = await describedTo(one);
   assert.match(text, /At most 7 open at once and 9 starts in all\./);
+  assert.equal(text.match(/20000/g)?.length, 1, "one limit for messages to workers");
   // The next starts wait for no runner, so each stays "starting", which is open.
   await one.restart({ runner: false });
   for (let n = 1; n <= 7; n++) assert.equal((await start(`n${n}`)).name, `n${n}`);
@@ -301,6 +351,38 @@ test("a worker ends while its lead rests for want of a computer: the lead is tol
   assert.deepEqual(await firings(), [["sent", null]]);
 });
 
+test("a worker that has worked rests as its next computer is refused: its lead is told once that it waits, and its next message goes on", { timeout: 240_000 }, async (t) => {
+  const desktop = fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } });
+  const computer = { kind: "desktop", provider: "e2b" };
+  const provider = await desktop.load();
+  let none;
+  const create = async (spec, context) => (none && context.requestId.includes(none) ? { ok: false, error: { code: "limit", message: "none free" } } : await provider.create(spec, context));
+  const one = await teamed(t, {
+    env: { E2B_API_KEY: "fake-test-key" }, agents: { lead: { computer }, w1: { computer } },
+    options: { computers: { load: async () => ({ ...provider, create }) }, runnerTiming: { computerBackoffMs: 5 } },
+  });
+  const work = calls([team({ action: "list" })]);
+  await one.say(calls([team({ action: "start", agent_id: "w1", name: "a", content: work })]));
+  const worker = await one.started("a");
+  await one.is(worker);
+  const heard = async (words) => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${worker} ${words}`)).length;
+  await until(async () => (await one.tick(), (await heard("ended")) > 0), 60_000, "the lead is told of its first end");
+  await one.is(one.lead);
+  none = worker;
+  await one.say(calls([team({ action: "message", name: "a", content: `Once more. ${work}` })]));
+  await until(async () => (await one.tick(), (await heard("waits: stopped")) > 0), 90_000, "the lead is told that it waits");
+  const { status, pending } = (await one.api("GET", `/runs/${worker}`)).body;
+  assert.deepEqual([status, pending.broke_off, pending.computer_unavailable], ["input_required", true, { reason: "capacity" }]);
+  for (let n = 0; n < 3; n++) await one.tick();
+  await one.is(one.lead);
+  assert.equal(await heard("waits: stopped"), 1);
+  none = undefined;
+  await one.say(calls([team({ action: "message", name: "a", content: `And again. ${work}` })]));
+  await until(async () => (await one.tick(), (await heard("ended")) > 1), 90_000, "it went on, and ended");
+  const all = (await one.messages(worker)).join("\n");
+  assert.deepEqual(["Once more.", "And again."].map((words) => all.split(words).length - 1), [1, 1], "both of its lead's messages are told, once");
+});
+
 test("a worker's end kept while its lead rests for want of a computer is told once, also when another worker's end opens the lead", { timeout: 240_000 }, async (t) => {
   const desktop = fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } });
   const computer = { kind: "desktop", provider: "e2b" };
@@ -373,6 +455,16 @@ test("a lead starts a worker, is told of its end and its message by id alone, an
   const [listed] = (await one.call({ action: "list" })).workers;
   assert.deepEqual([listed.name, listed.agent, listed.state, listed.last_words], ["a", "w1", "ended: completed", "Done."]);
   assert.equal(typeof listed.cost_usd, "number");
+});
+
+// A worker's computer is its own agent's, on the server's list: a lead with no network (egress "none", run-egress.ts)
+// starts none, so nothing it was handed reaches one with network.
+test("a lead whose computer has no network starts no worker", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const lead = await one.start("lead", "Hello.", { egress: "none" });
+  await one.is(lead);
+  assert.equal(await one.call({ action: "start", agent_id: "w1", name: "a", content: "x" }, { run: lead }), "team: your run's computer has no network and a worker's would, so it starts none.");
+  assert.deepEqual(await one.workers(lead), []);
 });
 
 test("a read of a worker says its state in list's words: at work, ended, stopped by its lead; a file's part says none", { timeout: 240_000 }, async (t) => {
@@ -831,6 +923,21 @@ test("a worker works on its agent's one folder as its lead does, whatever the se
     assert.deepEqual([await on(one.lead), await on(await one.worker("a")), await on(await one.start("other"))], [first === "1", first === "1", then === "1"]);
     assert.equal(await on(await one.worker("synced", "Hello.", { agentId: "w2" })), false);
   }
+});
+
+test("a worker of a lead whose launch can't say what it mounts has its agent's folder alone, and its read says so", { timeout: 300_000 }, async (t) => {
+  const one = await teamed(t, { env: { AGENTRUN_ONE_FILE_SYSTEM: "0" } });
+  const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"));
+  try {
+    const { body } = await db.get("SELECT body FROM run_launch WHERE run_id = ?", one.lead);
+    const launch = { ...(typeof body === "string" ? JSON.parse(body) : body), one_file_system: "from-a-later-version" };
+    assert.equal((await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(launch), one.lead)).changes, 1);
+  } finally {
+    await db.close();
+  }
+  const worker = await one.worker("a");
+  assert.equal(readLaunchBody((await one.store().runs.launch(worker)).body).oneFileSystem, "agent");
+  assert.equal((await one.api("GET", `/runs/${worker}`)).body.one_file_system, "agent");
 });
 
 test("a person's stop of the lead ends its open workers and its waiting start, a restart too", { timeout: 300_000 }, async (t) => {
@@ -1740,4 +1847,41 @@ test("model downloads let a lead read a worker's OBJ under the worker's cut", { 
   one.end();
   await one.ended();
   assert.equal(await one.read("mesh.obj"), "# [redacted]\nv 1 2 3\n");
+});
+
+test("a worker's browser starts signed out at every turn: nothing is saved for its agent, and a second lead starts that agent", { timeout: 300_000 }, async (t) => {
+  offlineBrowserbase();
+  vendorCalls.length = 0;
+  const fixture = (name) => new URL(`./fixtures/${name}`, import.meta.url).pathname;
+  const one = await teamed(t, { env: { BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "test-project" }, options: { fauxBrowser: fixture("faux-browser.mjs"), fauxVendorApi: fixture("faux-vendor-api.mjs") } });
+  const saved = () => savedSignIns(one.store(), one.sealKey, "w1");
+  const handed = async (run) => (await one.store().runs.get(run)).signInHanded ?? [];
+  const made = vendorCalls.length;
+  assert.ok(made > 0, "the lead, started by its person, had its agent's first one made");
+
+  const first = await one.worker("a");
+  await one.is(first);
+  assert.ok((await one.store().runs.launch(first)).body.default_tools.includes("browser"), "the worker has the browser");
+  assert.deepEqual(await saved(), []);
+  assert.equal(vendorCalls.length, made, "the vendor is asked for none");
+  assert.deepEqual(await handed(first), []);
+  const second = await one.start("lead");
+  await one.is(second);
+  const again = await one.worker("b", "Hello.", { run: second });
+  await one.is(again);
+  assert.deepEqual(await saved(), []);
+
+  // A sign-in saved for the agent since, a message from the worker's person, and another runner.
+  await saveSignIn(one.store(), one.sealKey, { agentId: "w1", provider: "browserbase", pointer: "ctx-of-w1" });
+  await one.restart();
+  const was = (await one.store().runs.get(first)).epoch;
+  await one.say("Go on.", first);
+  await until(async () => {
+    const row = await one.store().runs.get(first);
+    return row.epoch > was && row.state === "ended";
+  }, 60_000, "its second turn");
+  assert.deepEqual(await handed(first), []);
+  const own = await one.start("w1");
+  await one.is(own);
+  assert.deepEqual(await handed(own), [pointerHash("ctx-of-w1")], "its person's run is handed it");
 });

@@ -15,7 +15,7 @@ import { raw } from "./store-target.mjs";
 import { WebSocket, WebSocketServer } from "ws";
 import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
 import { until, codexServe, talked, dial, read, pausedSoon, askedWith, answered, GATEWAY_KEY, IDLE, IDLE_AGAINST } from "./codex-attach-support.mjs";
-import { agent, call, client, cookieOf, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { agent, call, client, cookieOf, follow, scratch, serve, startInProcessRunner, withEnv, wholeLines } from "./support.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
@@ -1608,7 +1608,7 @@ function codexMessages(data) {
   if (!existsSync(dir)) return [];
   return readdirSync(dir, { recursive: true }).filter((f) => /rollout-.*\.jsonl$/.test(String(f)))
     // Whole lines only: the last may still be being written.
-    .flatMap((f) => [...summarizeRollout(readFileSync(join(dir, String(f)), "utf8").split("\n").slice(0, -1).filter(Boolean)).clientIds]);
+    .flatMap((f) => [...summarizeRollout(wholeLines(readFileSync(join(dir, String(f)), "utf8"))).clientIds]);
 }
 
 /** The lines of Codex's rollout that the run's session holds in its mirror, read from the run's journal. */
@@ -1717,7 +1717,7 @@ test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a cl
   assert.equal(completed(again), 1, "no turn of its own after it");
   assert.equal(server.gw.seen.length, 2, "the steer's turn is the one in flight");
   // Codex is sent the steer under the id the TUI gave it, which is how the TUI knows its queued copy was read.
-  const steerFrames = readFileSync(frames, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).frame).filter((frame) => frame.method === "turn/steer");
+  const steerFrames = wholeLines(readFileSync(frames, "utf8")).map((line) => JSON.parse(line).frame).filter((frame) => frame.method === "turn/steer");
   assert.equal(steerFrames.length, 1, "sent Codex once");
   assert.equal(steerFrames[0].params.clientUserMessageId, "tui-steer-1", "under the TUI's own message id");
   await again.close();

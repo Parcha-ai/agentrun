@@ -11,7 +11,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { specFor, toolNames } from "./runner-spec-support.mjs";
-import { agent, answerFlow, builtConsole, call, cookieOf, follow, linkHarnesses, scratch, serve, withEnv } from "./support.mjs";
+import { agent, answerFlow, builtConsole, call, cookieOf, follow, linkHarnesses, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 import { offlineBrowserbase } from "./fixtures/offline-browserbase.mjs";
 
 // Browserbase, which a server holding a test key for it asks, is answered here, off the network.
@@ -155,7 +155,7 @@ test("through the API: an existing agent that names no browser gets it at its ne
   assert.deepEqual(browserOnly(plain.body.default_tools), ["browser"], "its launch keeps the default it got");
   assert.equal(plain.body.plane.browser, "browserbase", "its plane resolved the browser on the server's keys");
   assert.match(plain.view.result.final_answer, /The answer is forty-two\. This browser is browserbase's\./, "it browsed");
-  const ops = (await readFile(log, "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line).op);
+  const ops = wholeLines(await readFile(log, "utf8")).map((line) => JSON.parse(line).op);
   assert.ok(ops.includes("create") && ops.includes("release"), JSON.stringify(ops));
   // The agent's definition is as it was saved: nothing was written back.
   assert.deepEqual((await api("GET", "/agents/plain")).body.definition.tools, ["read"]);

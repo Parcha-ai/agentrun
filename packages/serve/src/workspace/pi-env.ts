@@ -26,7 +26,7 @@ import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { forModelBlocks } from "../result.js";
 import { OUTPUT_DIR } from "./attach.js";
 import { editArguments } from "./edit-arguments.js";
-import { portPath, relativePath } from "./paths.js";
+import { portPath, relativePath, underAgents } from "./paths.js";
 import { placed, type RunPlaces } from "./run-places.js";
 import type { CommandEnv } from "../runner/operator-github.js";
 import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
@@ -115,6 +115,10 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       const abs = placed(path, places, names.slice(1));
       if (abs === undefined) return err(new OutsideWorkspace(path));
       const holder = portPath(abs, [own.at]) === undefined ? { workspace, at: places.root } : own;
+      // To a file tool the agent folder's .agents/ is the run's own: it reads the skills of the server's record there, and
+      // writes none.
+      const inAgents = portPath(abs, [places.cwd]);
+      if (inAgents !== undefined && underAgents(inAgents)) return ok({ workspace: own.workspace, rel: relativePath(inAgents), abs });
       return ok({ workspace: holder.workspace, rel: relativePath(portPath(abs, [holder.at])!), abs });
     }
     const inHere = portPath(path, names);

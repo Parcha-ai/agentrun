@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { PARALLEL_EXTRACT_USD } from "@parcha/agentrun-web/server";
 import { CANARY } from "./fixtures/faux-parallel.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 
 const FAUX_PARALLEL = new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname;
 const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
@@ -40,7 +40,7 @@ async function readPages(t, id, absorbed, rate) {
   const { last } = await follow(api, started.body.run_id, ENDED, { deadlineMs: 150_000 });
   const view = (await api("GET", `/runs/${started.body.run_id}`)).body;
   const rows = (await api("GET", `/runs/${started.body.run_id}/timeline`)).body.rows;
-  const read = (await readFile(calls, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line)).flatMap((call) => call.urls ?? []);
+  const read = wholeLines(await readFile(calls, "utf8").catch(() => "")).map((line) => JSON.parse(line)).flatMap((call) => call.urls ?? []);
   return { status: last.status, view, rows, read };
 }
 

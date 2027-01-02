@@ -618,13 +618,14 @@ export function heldNumber(value: number | bigint, secrets: readonly string[]): 
 
 /** `value`, a run's workflow output, with redactedAnswer applied to each string and number in it, property NAMES
  *  included (a dictionary field can be keyed by anything a run wrote), its shape kept. Two names of one object that come
- *  out the same would merge one value over the other: that object is withheld whole, as "[redacted]". */
-export function redactedOutput(value: unknown, secrets: readonly string[]): unknown {
-  if (typeof value === "string") return redactedAnswer(value, secrets);
+ *  out the same would merge one value over the other: that object is withheld whole, as "[redacted]". `cover` is how a
+ *  string or a name is covered of `secrets`: a caller that keeps what it covered passes its own. */
+export function redactedOutput(value: unknown, secrets: readonly string[], cover: (text: string) => string = (text) => redactedAnswer(text, secrets)): unknown {
+  if (typeof value === "string") return cover(value);
   if (typeof value === "number" || typeof value === "bigint") return heldNumber(value, secrets) ? "[redacted]" : value;
-  if (Array.isArray(value)) return value.map((item) => redactedOutput(item, secrets));
+  if (Array.isArray(value)) return value.map((item) => redactedOutput(item, secrets, cover));
   if (value && typeof value === "object") {
-    const entries = Object.entries(value).map(([key, item]) => [redactedAnswer(key, secrets), redactedOutput(item, secrets)] as const);
+    const entries = Object.entries(value).map(([key, item]) => [cover(key), redactedOutput(item, secrets, cover)] as const);
     return new Set(entries.map(([key]) => key)).size === entries.length ? Object.fromEntries(entries) : "[redacted]";
   }
   return value;

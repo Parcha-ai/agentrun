@@ -5,7 +5,7 @@
 // from its words. A computer is back only when the provider reads it as this claim's, its folder reads back as it did,
 // and the machine has not started again since it last answered (startedSince): one that has may hold an empty folder,
 // which must never pass for the run's.
-import { broughtUnasked, type ComputerClient, type ComputerConnection, type ComputerError, type ComputerProvider, type ComputerRef, type DaemonMethod, type DaemonMethods, type Result, UnaskedRecord } from "@parcha/agentrun-computer";
+import { broughtUnasked, type ComputerClient, type ComputerConnection, type ComputerError, type ComputerProvider, type ComputerRef, type DaemonMethod, type DaemonMethods, type MountWatch, type Result, UnaskedRecord } from "@parcha/agentrun-computer";
 import { COMPUTER_ROOT } from "./paths.js";
 
 /** How long a claim waits for a computer whose connection died, from when it found so (`withinMs`), the pauses between its
@@ -107,6 +107,8 @@ export type Line = {
   over(): boolean;
   /** Told what the folder read back as, so a computer that comes back is held to the same. */
   readAs(mount: unknown): void;
+  /** Observe saves on the checked connection alone. */
+  watchMount(watch: MountWatch): void;
   /** Tells `told` whether what a second connection to a computer with an Archil mount is held to could be read
    *  (mountedSince), once for each read; never for a computer with no such mount. */
   marking(told: (read: boolean) => void): void;
@@ -143,6 +145,10 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
   let current = first;
   let heard = now();
   let turns = 0;
+  let watch: MountWatch | undefined;
+  const observe = (on: ComputerConnection) => on.watchMount?.(async look => {
+    if (!closed && current === on) await watch?.(look);
+  });
   let closed = false;
   let mount: string | undefined;
   /** What mountedSince read as this claim took the computer. */
@@ -186,6 +192,10 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
     },
     endedBy: () => current.endedBy?.() ?? last,
     over: () => unasked.over,
+    watchMount(listen) {
+      watch = listen;
+      observe(current);
+    },
     readAs(read) {
       mount = JSON.stringify(read);
       if ((read as { kind?: unknown } | undefined)?.kind !== "archil") return;
@@ -241,6 +251,7 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       unasked.left(old, old.client.brought?.());
       current = fresh;
       turns += 1;
+      if (watch) observe(fresh);
       // When it answered, not when the slower of the two was done: a restart in between is found by the next check.
       heard = answered;
       void old.close().catch(() => undefined);

@@ -18,7 +18,7 @@ import { HOLD, OFFERED_ENV, RELEASE_ENV } from "./fixtures/faux-mcp-offered.mjs"
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { queuedInRun } from "./queued-in-run.mjs";
-import { agent, follow, retried, scratch, serve as serveOf, withEnv } from "./support.mjs";
+import { agent, follow, retried, scratch, serve as serveOf, withEnv, wholeLines } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 
 const { runFolder } = await import("../dist/workspace/index.js");
@@ -70,7 +70,7 @@ test("pi: a run's first claim, handed no credential for a per_run server, is off
   const fake = await addGw(t, api);
   const save = await retried(api)("POST", "/agents", agent("reader", { tools: ["mcp:gw/add"], tool_settings: ALLOW }));
   assert.equal(save.status, 201, JSON.stringify(save.body));
-  const offeredNames = () => readFileSync(offered, "utf8").trim().split("\n").flatMap((line) => JSON.parse(line));
+  const offeredNames = () => wholeLines(readFileSync(offered, "utf8")).flatMap((line) => JSON.parse(line));
 
   const bare = await start(api, "reader", "Hi");
   assert.deepEqual(offeredNames().filter((name) => name.startsWith("mcp__gw__")), [], `no tool of gw offered: ${JSON.stringify([...new Set(offeredNames())])}`);
@@ -93,7 +93,7 @@ test("pi: a message that hands a per_run server's credential while the run's tur
   const fake = await addGw(t, api);
   const save = await retried(api)("POST", "/agents", agent("reader", { tools: ["mcp:gw/add"], tool_settings: ALLOW }));
   assert.equal(save.status, 201, JSON.stringify(save.body));
-  const offeredNames = () => readFileSync(offered, "utf8").trim().split("\n").flatMap((line) => JSON.parse(line));
+  const offeredNames = () => wholeLines(readFileSync(offered, "utf8")).flatMap((line) => JSON.parse(line));
 
   // The run's first turn is held open, on a claim that left gw out (its note is on the timeline).
   const started = await retried(api)("POST", "/agents/reader/runs", { input: { content: HOLD } });
@@ -206,7 +206,7 @@ test("codex: a run handed no credential for a per_run server is given its tools 
   await copyStandIn(standIn);
   // The stand-in's own note of the dynamic tools its thread has, at each start and resume (FAKE_CODEX_OFFERED).
   const offeredFile = join(dir, "offered.jsonl");
-  const offered = () => readFileSync(offeredFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const offered = () => wholeLines(readFileSync(offeredFile, "utf8")).map((line) => JSON.parse(line));
   withEnv(t, {
     AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"),
     AGENTRUN_CODEX_STANDIN: "1",

@@ -8,9 +8,9 @@ import type { Gate } from "../loop.js";
 type PassRelease = (how: { readonly parked?: ParkCause }) => Promise<void>;
 /** What a hook that waits on a last copy is lent: `extend`, `ms` more on the bound it runs under, for work that still gets
  *  further; `leaving`, whether it should stop waiting, for one whose work the release takes on; `ending`: this is the
- *  run's end, so its computer goes for good, not a park or a hand-over; `left`, the ms left before a close's cut, which no
+ *  run's end, with `cancelled` set for a cancel. `left` gives the ms before a close's cut, which no
  *  `extend` moves (Infinity with no close). */
-export type ReleaseRoom = { extend(ms: number): void; leaving?(): boolean; readonly ending?: true; left?(): number };
+export type ReleaseRoom = { extend(ms: number): void; leaving?(): boolean; readonly ending?: true; readonly cancelled?: boolean; left?(): number };
 type ReleaseHook = (harness: Harness, room?: ReleaseRoom) => void | Promise<void>;
 /** A computer's settle (runner/final-sync.ts registerComputerRelease): its time booked up to now. At a park, a shutdown
  *  or a lost claim it runs among the beforeRelease hooks, where it was registered (hostLifecycle); at the run's end it is
@@ -157,7 +157,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
 
   /** The release runs inside the journal gate. Stop hooks run in order.
    *  After a cut the current hosts book in parallel, within one margin. */
-  function hooksFor(on: Harness, phase: ReleasePhase = "release") {
+  function hooksFor(on: Harness, phase: ReleasePhase = "release", cancelled = false) {
     function invoke(fn: ReleaseHook, name: "beforeRelease" | "releaseCut" | "settle", room?: ReleaseRoom) {
       const warn = (error: unknown) => console.warn(`[runner] a tool host's ${name} failed: ${(error as Error)?.message ?? String(error)}`);
       return Promise.resolve().then(() => fn(on, room)).catch(warn);
@@ -183,7 +183,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
       const running = (async () => {
         for (const stop of hooks) {
           if (cut) return;
-          await invoke(stop, phase === "settle" ? "settle" : "beforeRelease", phase === "end" ? { ...room, ending: true } : room);
+          await invoke(stop, phase === "settle" ? "settle" : "beforeRelease", phase === "end" ? { ...room, ending: true, ...(cancelled ? { cancelled } : {}) } : room);
           finished += 1;
         }
       })();

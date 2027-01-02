@@ -169,7 +169,7 @@ test("a folder whose server has work of its own (an enabled trigger, a run not e
   await assert.rejects(evalTemplate({ dir: PKG, cases: ["all-pass"], data: queued.data, serve: { faux: FAUX } }), /has work of its own: 1 run not ended/);
   // Nothing ran: the owner's run is still queued.
   const again = await serve(t, { data: queued.data, runner: false });
-  const runs = (await again.api("GET", `/runs?agent_id=${queued.own}`)).body.runs;
+  const runs = (await again.api("GET", `/runs?agent=${queued.own}`)).body.runs;
   assert.deepEqual(runs.map((r) => r.status), ["queued"], JSON.stringify(runs));
 });
 

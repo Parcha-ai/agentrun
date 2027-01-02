@@ -40,6 +40,13 @@
       "where": "/usr/local/lib/node_modules/pnpm"
     },
     {
+      "name": "GitHub CLI (gh)",
+      "version": "2.108.0",
+      "license": "MIT",
+      "source": "https://github.com/cli/cli/releases (release tarball, sha256)",
+      "where": "/usr/local/bin/gh"
+    },
+    {
       "name": "PostgreSQL",
       "version": "17 (Debian 13 postgresql-17)",
       "license": "PostgreSQL",

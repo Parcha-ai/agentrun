@@ -5,6 +5,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { readPackages } from "../dist/templates.js";
+import { grantedTools } from "../dist/tools.js";
+import { workflowIssues } from "../dist/workflow-run.js";
+import { standIn } from "./template-decision-support.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
 
 /** A gateway host (nothing listens there: no run here reaches it) whose model the catalog does not list, so it has no
@@ -64,14 +68,21 @@ function readerFlowTemplate(root, version = "0.1.0") {
     },
     input: { schemaId: "In" },
     output: { schemaId: "Page", path: "home" },
-    root: { node: "chain", steps: [{ node: "call", label: "Read the home page", via: "tool", tool: "web_fetch", args: { url: "{website}" }, out: "Page", as: "home", deadline_s: 60 }] },
+    root: { node: "chain", steps: [{ node: "call", label: "Read the home page", via: "${parameters.transport}", tool: "web_fetch", args: { url: "{website}" }, out: "Page", as: "home", deadline_s: 60 }] },
   };
   writeFileSync(join(dir, "reader-flow.workflow.json"), JSON.stringify(flow, null, 2));
-  writeFileSync(join(dir, "agent.md"), ["---", "name: reader-flow", `version: ${version}`, "description: Reads a site's home page.", "workflow: reader-flow.workflow.json", "---", ""].join("\n"));
+  writeFileSync(join(dir, "agent.md"), ["---", "name: reader-flow", `version: ${version}`, "description: Reads a site's home page.", "workflow: reader-flow.workflow.json",
+    "parameters:", "  transport: { type: string, required: false, default: tool, description: Call transport. }", "---", ""].join("\n"));
   return join(root, "templates");
 }
 
-test("a workflow package that names no tools, its call node fetching a page: the plan of its update warns what the update warns, as the plan of its create warns what the create warns (no tool its tools leave out: a package naming none names them all)", { timeout: 60_000 }, async (t) => {
+async function checkListed(definition, name) {
+  const { issues, warnings } = await workflowIssues(definition.workflow, definition.tools);
+  assert.deepEqual(issues, [], name);
+  assert.deepEqual(warnings.filter((warning) => warning.includes("TOOL_NOT_LISTED")), [], name);
+}
+
+test("a workflow template lists its call tool on create and update, and a repeat apply is unchanged", { timeout: 60_000 }, async (t) => {
   const dir = await scratch(t);
   const { api } = await serve(t, { templates: readerFlowTemplate(dir), runner: false });
   const planned = await api("POST", "/templates/reader-flow/apply", { dry_run: true });
@@ -79,6 +90,12 @@ test("a workflow package that names no tools, its call node fetching a page: the
   const made = await api("POST", "/templates/reader-flow/apply", {});
   assert.equal(made.status, 201, JSON.stringify(made.body));
   assert.deepEqual(planned.body.plan.warnings, made.body.warnings, "the create");
+  const read = async () => (await api("GET", `/agents/${made.body.agent_id}`)).body.definition;
+  const definition = await read();
+  assert.deepEqual(definition.tools, ["web_fetch"]);
+  await checkListed(definition, "reader-flow");
+  const again = await api("POST", "/templates/reader-flow/apply", { agent_id: made.body.agent_id });
+  assert.equal(again.body.agent_change, "unchanged", JSON.stringify(again.body));
   readerFlowTemplate(dir, "0.2.0");
   const update = await api("POST", "/templates/reader-flow/apply", { agent_id: made.body.agent_id, dry_run: true });
   assert.equal(update.status, 200, JSON.stringify(update.body));
@@ -86,5 +103,44 @@ test("a workflow package that names no tools, its call node fetching a page: the
   const updated = await api("POST", "/templates/reader-flow/apply", { agent_id: made.body.agent_id });
   assert.equal(updated.status, 200, JSON.stringify(updated.body));
   assert.ok(!updated.body.warnings.some((one) => one.code === "TOOL_NOT_LISTED"), JSON.stringify(updated.body.warnings));
+  assert.deepEqual((await read()).tools, ["web_fetch"]);
   assert.deepEqual(update.body.plan.warnings, updated.body.warnings, "the update");
+});
+
+test("each bundled workflow agent lists the tools its calls use", async (t) => {
+  withEnv(t, { TYPESAFE_API_KEY: standIn(), OPENROUTER_API_KEY: standIn() });
+  const { api } = await serve(t, { runner: false });
+  const packages = readPackages().filter((pkg) => pkg.workflow);
+  assert.ok(packages.length);
+  for (const pkg of packages) {
+    const made = await api("POST", `/templates/${pkg.id}/apply`, {});
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    const { definition } = (await api("GET", `/agents/${made.body.agent_id}`)).body;
+    await checkListed(definition, pkg.name);
+  }
+});
+
+test("a workflow template grants its run exactly the tools its workflow grants", async (t) => {
+  const { api } = await serve(t, { templates: readerFlowTemplate(await scratch(t)), runner: false });
+  const made = await api("POST", "/templates/reader-flow/apply", {});
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const { workflow, tools } = (await api("GET", `/agents/${made.body.agent_id}`)).body.definition;
+  const expected = await grantedTools({ kind: "workflow", workflow });
+  assert.deepEqual(expected, ["web_fetch"]);
+  assert.deepEqual(await grantedTools({ kind: "workflow", workflow, tools }), expected);
+});
+
+test("a workflow plan and apply report the call field for an invalid transport and save only a valid workflow", async (t) => {
+  const { api } = await serve(t, { templates: readerFlowTemplate(await scratch(t)), runner: false });
+  const apply = (transport, dry_run) => api("POST", "/templates/reader-flow/apply", { parameters: { transport }, dry_run });
+  const plan = await apply("invalid", true);
+  const refused = await apply("invalid", false);
+  assert.deepEqual([plan.status, refused.status], [422, 422]);
+  for (const { body } of [plan, refused]) {
+    assert.ok(body.error.fields.some(({ field, code }) => field === "definition.workflow/root/steps/0" && code === "NODE_FIELD_INVALID"), JSON.stringify(body.error));
+  }
+  assert.deepEqual((await api("GET", "/agents")).body.agents, []);
+  const made = await apply("tool", false);
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.deepEqual((await api("GET", `/agents/${made.body.agent_id}`)).body.definition.tools, ["web_fetch"]);
 });

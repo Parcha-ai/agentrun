@@ -8,6 +8,7 @@
 // default RELEASE_MARGIN_MS). A release under the cleanup bound is awaited; a tool
 // host that never lets go holds close() only to the bound, what the release booked before it stands, and the run's root
 // says the release was cut.
+import { wholeLines } from "./whole-lines.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -206,7 +207,7 @@ async function piRun(t, prefix, { runnerOptions = {}, launch = {}, env = {}, ori
   await until(() => requests.length >= ready, "the request after the snapshot is in flight");
   const live = () => (existsSync(state) ? JSON.parse(readFileSync(state, "utf8")) : []);
   if (opened) assert.equal(live().length, 1, "the snapshot opened one session");
-  const releases = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((row) => row.op === "release") : []);
+  const releases = () => (existsSync(log) ? wholeLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line)).filter((row) => row.op === "release") : []);
   return { dir, server, store, runner, live, releases, requests, again: (name = "runner-b") => start(name) };
 }
 
@@ -288,7 +289,7 @@ test("pi: a cut releases the session of the run's labels that nobody held, which
   const hold = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "release-hold-")), "let-go");
   t.after(() => writeFileSync(hold, ""));
   const { dir, server, runner, releases } = await piRun(t, "runner-close-cut-unheld-", { runnerOptions: { cleanupMs: CLEANUP_MS }, launch: { max_cost_usd: 1 }, env: { FAUX_BROWSER_RELEASE_HOLD: hold, FAUX_BROWSER_UNHELD: "600", FAUX_BROWSER_UNHELD_LISTED: "1" }, opened: false });
-  const made = readFileSync(join(dir, "faux-browser.log"), "utf8").trim().split("\n").map((line) => JSON.parse(line)).find((row) => row.op === "unheld-made");
+  const made = wholeLines(readFileSync(join(dir, "faux-browser.log"), "utf8")).map((line) => JSON.parse(line)).find((row) => row.op === "unheld-made");
   assert.ok(made, "the faux vendor made a session nobody holds beside the run's own");
 
   await runner.close();

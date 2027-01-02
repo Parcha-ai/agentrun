@@ -44,7 +44,7 @@ const rowOf = (value: unknown): Row | undefined => {
 };
 
 export type EarlierFolderDeps = {
-  readonly store: Pick<Store, "runs" | "settings" | "sealedKeys" | "triggers" | "runOfOrigin" | "commands">;
+  readonly store: Pick<Store, "runs" | "settings" | "sealedKeys" | "triggers" | "runOfOrigin" | "commands" | "readJournal">;
   readonly data: string;
   readonly sealKey: Buffer | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;
@@ -104,14 +104,11 @@ export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, a
   } else if (!(await store.settings.replaceIf(key, before, begun, claim))) throw gone();
   if (!disk) await clearLocalCopy(folder, new Set(own), deps.data);
 
-  const source = await runFolderSource(store, from.run, there);
-  if (!source) {
-    await stands();
-    throw not("its folder is not there");
-  }
   let made = true;
   let copied: Awaited<ReturnType<typeof copyFolder>>;
   try {
+    const source = await runFolderSource(store, from.run, there, signal);
+    if (!source) throw new FolderNotCopied("its folder is not there");
     copied = await copyFolder(source, to, { leave: staysBehind, own: new Set(own), ...options, ...(tries > 1 ? { listed: ({ files, bytes }) => log(logLine("earlier_folder_again", { run: claim.runId, try: tries, files, bytes })) } : {}) });
     if (disk) made = await madeOnDisk(disk, to, archil!, signal);
   } catch (error) {

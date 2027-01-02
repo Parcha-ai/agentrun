@@ -11,7 +11,7 @@ import { parsePointerWarning } from "@parcha/agentrun-dsl";
 import { completer } from "../dist/llm.js";
 import { MAX_PAGE_PX, pagesStem, pdfPages } from "../dist/pdf-pages.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { flowAgent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { flowAgent, follow, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 
 /** A fake's key: a stand-in it never checks, held in a name so no key literal sits beside a key variable. */
 const STAND_IN = "faux-test-placeholder";
@@ -186,7 +186,7 @@ test("a run's graph reads while it goes and while it is paused mid-map at maxCon
   }
   // The judges in flight finish: every request sent has its receipt, and no call is working. Nothing new starts; every
   // read answers live.
-  const sent = async () => (await readFile(join(dir, "calls.jsonl"), "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+  const sent = async () => wholeLines(await readFile(join(dir, "calls.jsonl"), "utf8").catch(() => "")).length;
   let settled;
   for (const end = Date.now() + 60_000; ; ) {
     settled = await read();
@@ -252,7 +252,7 @@ test("a pause that lands while a map's other decisions are in flight keeps their
     return answer.body;
   };
   /** The decisions the faux answered or is answering: one line each, written when its hold lets it go. */
-  const asked = async () => (await readFile(calls, "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+  const asked = async () => wholeLines(await readFile(calls, "utf8").catch(() => "")).length;
   // The map's four branches each hold a decision in flight: the run's timeline lists each request sent and not answered.
   for (const end = Date.now() + 60_000; ; ) {
     const page = (await api("GET", `/runs/${id}/timeline`)).body;
@@ -344,7 +344,7 @@ test("a pause while a map that runs one item at a time has a decision in flight:
     assert.equal(answer.status, 200, JSON.stringify(answer.body));
     return answer.body;
   };
-  const asked = async () => (await readFile(calls, "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+  const asked = async () => wholeLines(await readFile(calls, "utf8").catch(() => "")).length;
   for (const end = Date.now() + 60_000; ; ) {
     const page = (await api("GET", `/runs/${id}/timeline`)).body;
     if (page.in_flight?.length === 1) break;

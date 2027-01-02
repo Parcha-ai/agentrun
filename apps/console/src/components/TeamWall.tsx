@@ -3,6 +3,7 @@ import { type FocusEvent, type ReactNode, useEffect, useRef, useState } from "re
 import { Face } from "@/components/Face";
 import { FactorySession } from "@/components/FactorySession";
 import { NeedsAnswer } from "@/components/NeedsTile";
+import { archiveWords } from "@/components/NeedsYou";
 import { RowTitle } from "@/components/Timeline";
 import { Banner } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
@@ -64,6 +65,7 @@ export function TeamWall({ v2, lead, team, caps, agentName, open, onOpen, onChan
   const shown = order.filter((id) => !filter || STATE_WORDS[stateOf(id)] === filter || pinned.includes(id));
   const asks = shown.length > 0 && stateOf(shown[0]!) === "needs_you";
   const mayAnswer = caps?.features.messages.answer === true;
+  const archivedQuestion = lead.archived_at && lead.pending?.kind === "question";
   const opened = open === null ? undefined : byId.get(open);
   const wall = useRef<HTMLUListElement>(null);
   const pane = useRef<HTMLDivElement>(null);
@@ -86,9 +88,11 @@ export function TeamWall({ v2, lead, team, caps, agentName, open, onOpen, onChan
         </div>
         {failed && <div className="px-5 pt-3 md:px-8"><Banner tone="error" actions={<Button size="xs" onClick={reload}>Try again</Button>}>The team could not be read again. This is how it last stood.</Banner></div>}
         {teamState(lead) === "needs_you" && (
-          <section aria-label="The lead needs you" data-still={aim(lead)} className="mx-5 mt-4 bg-primary p-4 text-primary-foreground md:mx-8">
+          <section aria-label="The lead needs you" data-still={aim(lead)} className={cn("mx-5 mt-4 p-4 md:mx-8", archivedQuestion ? "border bg-card text-card-foreground" : "bg-primary text-primary-foreground")}>
             <p className="caps mb-2 flex items-center gap-2 text-label"><MessageCircleQuestion className="size-3.5" aria-hidden /> The lead needs you</p>
-            <NeedsAnswer v2={v2} run={lead} name="the lead" mayAnswer={mayAnswer} onAnswered={() => { reload(); onChanged(); }} />
+            <NeedsAnswer v2={v2} run={lead} name="the lead" mayAnswer={mayAnswer}
+              answerNotice={archivedQuestion && open !== null ? archiveWords(lead, "answer") : undefined}
+              onAnswered={() => { reload(); onChanged(); }} />
           </section>
         )}
         <div className="min-h-0 flex-1 px-5 py-4 md:px-8">

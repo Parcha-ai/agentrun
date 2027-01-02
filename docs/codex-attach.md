@@ -47,8 +47,9 @@ app-server.
    one is told to clients as completed, live and read back, and a read-back gives the call as the agent's message with
    the question and its choices. That holds whichever call of the turn came last: the host says which turns it cut at
    their question, and the run's log keeps that, and keeps a stop, which reads as interrupted.
-   **Live**, a run that parks on the question closes its session, and `agentrun codex` says the question in its own
-   line. A run that holds its session on it (a browser is open) closes nothing, so the hub tells the question as the
+   **Live**, when a run parks on a question and closes its session, `agentrun codex` shows the question in a line
+   or opens Codex's own picker for single-choice questions, where Esc goes back to typing.
+   A run that holds its session on it (a browser is open) closes nothing, so the hub tells the question as the
    agent's message, to the clients that heard the turn end, less those a read's answer has given it since, and to any
    still resuming. A client whose read is still under way is told too, so it can get it twice under one id. That message is marked
    (`agentrunAsked`): should the session close later, `agentrun codex` asks for the answer without saying the question

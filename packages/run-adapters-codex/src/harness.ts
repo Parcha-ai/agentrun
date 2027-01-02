@@ -14,8 +14,8 @@ import {
   contextNote,
   hostNoteEntry,
   hostNoteText,
+  lastStop,
   failureText,
-  heldAtStop,
   gatewayCredential,
   gatewayHandler,
   gatewayUrl,
@@ -53,7 +53,7 @@ import { type AttachLink, type AttachPoint, QUESTION_STREAM } from './attach.js'
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { CallLine } from './call-line.js';
-import { codeMode, REAL_CLOCK, SILENT_STREAM, type SilenceClock, type SilentScript } from './code-mode.js';
+import { codeMode, MAX_TIMER_MS, REAL_CLOCK, SILENT_STREAM, type SilenceClock, type SilentScript } from './code-mode.js';
 import { BEGIN_MS, childContext, Children, ChildNotice } from './children.js';
 import { CODEX_CELL_LOG, NESTED_CALL } from './scripts.js';
 import { danglingCalls, lostTokenCount, nextRolloutOrdinal, settleCall } from './transcript.js';
@@ -193,7 +193,8 @@ export interface CodexHarnessOptions {
   inboxPollMs?: number;
   /** Diagnostics (stderr noise, declined approvals, the sandbox's lifecycle). */
   log?: (message: string, fields?: Record<string, unknown>) => void;
-  /** For tests: the clock a code-mode host's silence (HOST_SILENCE_MS) is timed on. Default the real one. */
+  /** For tests: the clock a code-mode host's silence (HOST_SILENCE_MS) and the wait for host calls that still run are timed
+   *  on. Default the real one. */
   clock?: SilenceClock;
   /** For tests: the clock Codex's own quiet (`idleMs`) is timed on, apart from `clock`, so a test that moves one clock to
    *  the host's silence never moves the other. Default the real one. */
@@ -241,7 +242,7 @@ export interface CodexMachine {
   appServerEnv?: Readonly<Record<string, string>>;
   /** `sandbox({ network })`: the gateway handler refuses what would reach past it through the provider. Default `allow-all`. */
   network?: 'allow-all' | 'deny-all' | { readonly allow: readonly string[] };
-  /** `sandbox({ commandTimeoutMs })`: a built-in command's longest run, within the time left in the invocation. */
+  /** `sandbox({ commandTimeoutMs })`: a built-in command's longest run, within the time left before the drive's deadline. */
   commandTimeoutMs?: number;
 }
 
@@ -327,10 +328,13 @@ export class Slots {
   }
 }
 
-/** A command still running this close to the invocation's end is stopped, with a definite outcome (the kernel's 15 s margin, and time to record it). */
+/** A command still running this close to the drive's deadline is stopped, with a definite outcome (the kernel's 15 s margin, and time to record it). */
 const COMMAND_MARGIN_MS = 25_000;
-/** The kernel's own bound on an invocation when the World reports no deadline (`DriverOptions.maxInvocationMs`'s default). */
-const DEFAULT_INVOCATION_MS = 10 * 60_000;
+/** How long from its start a drive holds app-server for its clients at most, less the margins `hold` takes off. */
+const HOLD_BOUND_MS = 10 * 60_000;
+/** How long a drive with no deadline waits for a host call that still runs, from the first wait for it: one that never
+ *  settles does not hold the drive for good. */
+const UNSETTLED_CALLS_MS = 10 * 60_000;
 /** How long after a sub-agent's end the main thread's turn waits for Codex to wake it on it (about 20 ms when measured). */
 const WAKE_MS = 2_000;
 /** How long a turn Codex started outside the session's may take to end once interrupted. */
@@ -371,8 +375,8 @@ export const TIMEOUT_TEXT = 'The command ran out of time in this invocation and 
 export const NO_TIME_TEXT = 'Not run: too little time was left in this invocation to run it and record its outcome. Nothing happened; make the same call again.';
 /** How often a drive holding app-server for its clients looks at its inbox with no hint, ms. */
 const HOLD_LOOK_MS = 1_000;
-/** The least a turn a held drive takes has before its invocation's command margin: one with less is left to the next
- *  drive, which has an invocation (and a deadline) of its own. */
+/** The least a turn a held drive takes has before its hold's bound less the command margin: one with less is left to the
+ *  next drive, which has a bound (and any deadline) of its own. */
 const HOLD_TURN_MS = 60_000;
 /** Rollout tail failures in one turn before the turn ends with an `Unavailable` instead of another redelivery. */
 const MAX_TAIL_FAILURES = 3;
@@ -497,12 +501,12 @@ function testGuard(): void {
   if (process.env.NODE_ENV === 'production') throw new TypeError('agentrun-harness-codex: a stand-in app-server refuses to run in production');
 }
 
-/** When this invocation ends: the World's runtime deadline if it reports one, at most the kernel's default bound away. */
-async function invocationDeadline(ctx: DriveContext): Promise<number> {
+/** When this drive must have let go, where its host names it: `ctx.deadline` or the World's runtime deadline, the earlier
+ *  where both do. A host that names neither has none. */
+async function invocationDeadline(ctx: DriveContext): Promise<number | undefined> {
   const reported = await (ctx.world as { getRuntimeDeadline?: () => Promise<Date | undefined> }).getRuntimeDeadline?.().catch(() => undefined);
-  const cap = Date.now() + DEFAULT_INVOCATION_MS;
-  const at = reported instanceof Date ? reported.getTime() : NaN;
-  return Number.isFinite(at) ? Math.min(at, cap) : cap;
+  const named = [ctx.deadline, reported instanceof Date ? reported.getTime() : undefined].filter((at): at is number => Number.isFinite(at));
+  return named.length ? Math.min(...named) : undefined;
 }
 
 function sandboxRequired(why: string): Unavailable {
@@ -523,14 +527,17 @@ interface Invocation {
   fg: Mutex;
   /** A code-mode script's replay-safe calls: NESTED_SLOTS at a time, beside the one app tool (`fg`), across re-attaches too. */
   nested: Slots;
-  /** The app's tool calls still running (in the Function): a re-attach waits for them. */
-  inflight: Set<Promise<unknown>>;
+  /** The app's tool calls still running (in the Function): a re-attach waits for them. Each with when a drive with no
+   *  deadline gives it up, set by the first wait for it. */
+  inflight: Map<Promise<unknown>, number | undefined>;
   /** The sandbox's notes went to the model in a turn of this invocation (they are not sent again). */
   notesShown: boolean;
   /** What the notes the model saw described (`SessionMachine.notesKey` of the attach that carried them): only that loss is acknowledged. */
   notesKey?: string;
   /** And the record was told. */
   notesAcknowledged: boolean;
+  /** When a hold for clients ends, less its margins (HOLD_BOUND_MS, or the drive's deadline where that is sooner). */
+  holdBy: number;
 }
 
 type SandboxMode = NonNullable<CodexHarnessOptions['sandboxMode']>;
@@ -576,6 +583,9 @@ export interface CodexHarness extends Harness {
  *  without reading stacks (which a bundle renames): it goes once the drive takes the start, or once the session lets it go. */
 const EARLY_START_LISTENER: unique symbol = Symbol.for('agentrun.codex.early-start-listener');
 
+/** What the model is told of a person's stop between two steps. */
+const STOPPED_WORK = '(The person stopped the work above here.)';
+
 export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
   const builtinsOn = options.builtins ?? false;
   if (options.sandboxMode !== undefined) {
@@ -608,7 +618,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       }
       if (!spec) throw sandboxRequired('this harness was given no sandbox machine.');
       const deadline = await invocationDeadline(ctx);
-      const invocation: Invocation = { fg: new Mutex(), nested: new Slots(NESTED_SLOTS), inflight: new Set(), notesShown: false, notesAcknowledged: false };
+      const invocation: Invocation = { fg: new Mutex(), nested: new Slots(NESTED_SLOTS), inflight: new Map(), notesShown: false, notesAcknowledged: false, holdBy: Math.min(deadline ?? Infinity, Date.now() + HOLD_BOUND_MS) };
       // A link to the VM lost mid-drive: the drive is rebuilt from the log on a re-attached machine, in this invocation.
       for (let relinks = 0; ; relinks++) {
         const held: { lost?: boolean } = {};
@@ -648,7 +658,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
   };
 
   /** The machine a drive runs on, attached through the sandbox tier, with its model steps; the credential asked in `context`. */
-  async function attach(ctx: DriveContext, spec: CodexMachine, deadline: number, context: CredentialContext): Promise<{ steps: ModelSteps; machine: SessionMachine }> {
+  async function attach(ctx: DriveContext, spec: CodexMachine, deadline: number | undefined, context: CredentialContext): Promise<{ steps: ModelSteps; machine: SessionMachine }> {
     const credential = options.credential ?? gatewayCredential;
     // Every model request, through the handler: the drive's model steps, written around a "Crash during: model" drill.
     const steps = new ModelSteps(ctx, { log });
@@ -664,7 +674,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     });
     let machine: SessionMachine;
     try {
-      machine = await attachInDrive(ctx, spec.acquire, { model: handler, deadline });
+      machine = await attachInDrive(ctx, spec.acquire, { model: handler, ...(deadline === undefined ? {} : { deadline }) });
     } catch (err) {
       await steps.close();
       throw err;
@@ -857,7 +867,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
   }
 
   /** One drive on one attach of the session's VM. */
-  async function driveOn(ctx: DriveContext, spec: CodexMachine, deadline: number, invocation: Invocation, held: { lost?: boolean }): Promise<void> {
+  async function driveOn(ctx: DriveContext, spec: CodexMachine, deadline: number | undefined, invocation: Invocation, held: { lost?: boolean }): Promise<void> {
+    /** What is left before the drive's deadline, ms: without end where it has none. */
+    const timeLeft = () => (deadline === undefined ? Infinity : deadline - Date.now());
     /** Host calls this drive resumed with and did not settle (it was woken for clients alone): it holds, and takes no turn. */
     let callsLeft = false;
     const journal = new NativeJournal(ctx);
@@ -900,12 +912,53 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     // left on it would keep the drive's whole frame (its model proxy and the request it last sent, the rollout's lines)
     // alive for the rest of the session, one more for each turn.
     const unlisten: (() => void)[] = [];
-    /** The app's tools still running (invocation.inflight) settled, or `until` passed. */
-    const inflightSettled = async (until: number): Promise<void> => {
-      if (!invocation.inflight.size) return;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([Promise.allSettled([...invocation.inflight]), new Promise<void>((r) => (timer = setTimeout(r, Math.max(0, until - Date.now()))))]);
-      clearTimeout(timer);
+    // The real timer here holds the process open while it waits; the host's silence's does not (REAL_CLOCK).
+    const callsClock: SilenceClock = options.clock ?? { now: () => Date.now(), setTimeout: (fire, ms) => setTimeout(fire, ms), clearTimeout: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>) };
+    /** Once a wait below has seen a stop: when the calls told to stop are let go, one moment for the whole drive. */
+    let stopUntil: number | undefined;
+    /** The app's tools still running (invocation.inflight) settled, or the wait's time passed: the drive's deadline, or with
+     *  none, each call's own UNSETTLED_CALLS_MS from the first wait for it, so a later wait gives it no new time. A stop,
+     *  before the wait or during it, gives them HOST_CALL_STOP_MS. */
+    const inflightSettled = async (): Promise<void> => {
+      /** The calls this wait is for that are still out, each with its own end. */
+      const out = new Map<Promise<unknown>, number>();
+      for (const [call, end = callsClock.now() + UNSETTLED_CALLS_MS] of invocation.inflight) {
+        invocation.inflight.set(call, end);
+        out.set(call, end);
+      }
+      if (!out.size) return;
+      let timer: unknown;
+      let stop = () => {};
+      await new Promise<void>((resolve) => {
+        let over = false;
+        /** Sets the timer to what is left of the wait, or ends it: at the start, at a stop, and as each call settles. */
+        const look = () => {
+          if (over) return;
+          if (timer !== undefined) callsClock.clearTimeout(timer);
+          const left = out.size ? (stopUntil ?? deadline ?? Math.max(...out.values())) - callsClock.now() : 0;
+          if (left <= 0) {
+            over = true;
+            return resolve();
+          }
+          timer = callsClock.setTimeout(look, Math.min(MAX_TIMER_MS, left));
+        };
+        for (const call of out.keys()) {
+          const settled = () => {
+            out.delete(call);
+            look();
+          };
+          void call.then(settled, settled);
+        }
+        stop = () => {
+          stopUntil ??= callsClock.now() + HOST_CALL_STOP_MS;
+          look();
+        };
+        if (ctx.signal.aborted) return stop();
+        look();
+        ctx.signal.addEventListener('abort', stop, { once: true });
+      });
+      ctx.signal.removeEventListener('abort', stop);
+      if (timer !== undefined) callsClock.clearTimeout(timer);
     };
     try {
       // From here every path out goes through the finally: a throw in the setup below (the Files manifest, the log's
@@ -969,12 +1022,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         guard: (p) => guard(p),
         waitMs: () => barrierWaitMs(),
         declined: LAGGING_RESULT,
-        deadline,
+        ...(deadline === undefined ? {} : { deadline }),
         main: () => synced(),
         logged: () => logged,
         broken: (err) => broken(err),
         changed: () => rested(),
-        hostFailed: (text) => hostFailed(text),
+        hostFailed: (text, silent) => hostFailed(text, undefined, silent),
         ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}),
         searched: (item, conversation) => {
           const search = { id: String(item.id), input: webSearchInput(item), conversation };
@@ -1150,8 +1203,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
         mirror();
       };
-      /** The barrier's bound now: `BARRIER_WAIT_MS`, less when the invocation has less left than that before its commands' margin. */
-      const barrierWaitMs = () => Math.min(BARRIER_WAIT_MS, deadline - Date.now() - COMMAND_MARGIN_MS);
+      /** The barrier's bound now: `BARRIER_WAIT_MS`, less when the drive has less left than that before its commands' margin. */
+      const barrierWaitMs = () => Math.min(BARRIER_WAIT_MS, timeLeft() - COMMAND_MARGIN_MS);
       /** The turns (`since`) a silent host has ended a script of: each starts app-server anew once. */
       const silenced = new Set((await journal.read<SilentScript>(SILENT_STREAM)).map((r) => r.data.since));
       const since = () => openTurn(ctx.state())?.since ?? -1;
@@ -1171,18 +1224,33 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         await journal.flush();
         throw new Restart('codex-code-mode-host went silent on a script');
       };
+      /** Why app-server is not started anew for a silent host, one word for the log; undefined: it is, once in a turn, within
+       *  the restarts a turn has and the drive's time. A stop, the cap's cut and a failure come first. */
+      const noRestart = (t: ActiveTurn | undefined, exec: string | undefined): string | undefined => {
+        // A sub-agent's script is not ended this way.
+        if (exec === undefined) return 'subagent';
+        if (!t) return 'ended';
+        if (t.stopped || ctx.signal.aborted) return 'stopped';
+        if (t.cut) return 'cut';
+        if (t.hostFailed !== undefined || t.idleFailed !== undefined) return 'failed';
+        if (machine.signal.aborted) return 'link';
+        if (silenced.has(since())) return 'second';
+        if (ctx.attempt >= APP_SERVER_RESTARTS) return 'restarts';
+        if (timeLeft() <= COMMAND_MARGIN_MS) return 'deadline';
+        return undefined;
+      };
       const hostFailed = (text: string, exec?: string, silent?: boolean): void => {
         const t = active;
         // Its script is being ended already: what Codex says of it after is that ending's.
         if (t?.silent) return;
-        // Once in a turn, within the restarts a turn has and the invocation's time; a stop, the cap's cut and a failure come first.
-        if (silent && exec !== undefined && t && t.hostFailed === undefined && t.idleFailed === undefined && !t.cut && !t.stopped && !ctx.signal.aborted && !machine.signal.aborted && ctx.attempt < APP_SERVER_RESTARTS && deadline - Date.now() > COMMAND_MARGIN_MS && !silenced.has(since())) {
+        const refused = silent ? noRestart(t, exec) : undefined;
+        if (silent && refused === undefined) {
           log('codex: the code-mode host went silent on a script: app-server is started anew, and the model is told', { said: text.slice(0, 200), attempt: ctx.attempt });
-          t.silent = startAnew(t, exec);
-          t.silent.catch(() => {});
-          return t.done({ status: 'interrupted' });
+          t!.silent = startAnew(t!, exec!);
+          t!.silent.catch(() => {});
+          return t!.done({ status: 'interrupted' });
         }
-        log('codex: codex-code-mode-host did not run a script: the turn fails', { said: text.slice(0, 200) });
+        log('codex: codex-code-mode-host did not run a script: the turn fails', { said: text.slice(0, 200), ...(refused ? { refused } : {}) });
         if (!t || t.hostFailed !== undefined || t.cut || t.stopped) return;
         t.hostFailed = text;
         // The main thread rests while the sub-agent whose script it was works: nothing of its own is left to stop.
@@ -1194,7 +1262,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // Codex would end the turn completed, or wait on the host past any bound. The turn is stopped here, and fails naming
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
         // writes for the exec it stopped ("aborted by user ...") is the stop's.
-        deadline,
+        ...(deadline === undefined ? {} : { deadline }),
         ...(options.clock ? { clock: options.clock } : {}),
         hostFailed: (text, exec, silent) => hostFailed(text, exec, silent),
       });
@@ -1386,10 +1454,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const accepted = new Set<string>();
       /** Commands the deadline stopped: their outcome says so. */
       const timedOut = new Set<string>();
-      /** A running command past the time this invocation has left: its turn is interrupted, and its outcome (when the item completes) says it was stopped. */
+      /** A running command past the time the drive has left, or its own bound (`commandTimeoutMs`): its turn is interrupted, and
+       *  its outcome (when the item completes) says it was stopped. With neither it runs on. */
       const clamp = (id: string, turnId: string | undefined) => {
         if (clamps.has(id)) return;
-        const limit = Math.min(spec.commandTimeoutMs ?? Infinity, deadline - Date.now() - COMMAND_MARGIN_MS);
+        const limit = Math.min(spec.commandTimeoutMs ?? Infinity, timeLeft() - COMMAND_MARGIN_MS);
+        if (limit === Infinity) return;
         clamps.set(
           id,
           setTimeout(
@@ -1411,7 +1481,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
                 log('codex: the turn could not be interrupted', { callId: id, error: String((err as Error)?.message ?? err).slice(0, 200) });
               });
             },
-            Math.max(0, Math.min(limit, 2 ** 31 - 1))
+            Math.max(0, Math.min(limit, MAX_TIMER_MS))
           )
         );
       };
@@ -1748,7 +1818,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (!entered) return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
         // Tracked for the invocation: a re-attach waits for it, so the next drive reads its real outcome.
         const { run } = entered;
-        invocation.inflight.add(run);
+        invocation.inflight.set(run, undefined);
         void run.then(
           () => invocation.inflight.delete(run),
           () => invocation.inflight.delete(run)
@@ -1806,7 +1876,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             const turnId = typeof p.turnId === 'string' ? p.turnId : undefined;
             try {
               // Too close to the invocation's end to run a command and record its outcome: declined, never run (an intent already written gets that outcome).
-              if (item.type === 'commandExecution' && deadline - Date.now() < COMMAND_MARGIN_MS) {
+              if (item.type === 'commandExecution' && timeLeft() < COMMAND_MARGIN_MS) {
                 const begun = await starting.get(itemId)?.catch(() => undefined);
                 if (begun && !('lagging' in begun) && begun.run) await calls.end(itemId, { text: NO_TIME_TEXT, isError: true });
                 log('codex: declined a command too close to the end of the invocation', { itemId });
@@ -2005,8 +2075,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         approvalPolicy: 'untrusted',
         ...(options.effort ? { effort: options.effort } : {}),
       });
-      /** The messages above that a person stopped before any work on them began, until the next turn says so. */
-      let stoppedAbove = 0;
+      /** What the next turn says first of the person's last stop. */
+      let stopSaid: string | undefined;
       /** Whether the last Codex turn failed with a steer on the thread that no request held. */
       let unasked = false;
       /** One Codex turn, to its end line. The session's turn ends in `turn`. */
@@ -2031,8 +2101,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // keeps a user's items. In the log before they count as told: a crash between the two says one again, never none.
         const due = options.hostNotes?.due() ?? [];
         // A half-written answer has the host's own note of the stop.
-        const words = stoppedAbove && !due.some((said) => said.includes(STOPPED_ANSWER)) ? [stoppedLine(stoppedAbove), ...due] : due;
-        stoppedAbove = 0;
+        const words = stopSaid && !due.some((said) => said.includes(STOPPED_ANSWER)) ? [stopSaid, ...due] : due;
+        stopSaid = undefined;
         if (words.length) {
           for (const said of words) journal.message(hostNoteEntry(said));
           await guard(rpc.request('thread/inject_items', { threadId, items: words.map((said) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text: hostNoteText(said) }] })) }));
@@ -2117,7 +2187,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // Told only once the host calls a script left running (it ended before them) have settled: with clients attached
         // the drive holds on, and the host may end the run on this end, as it did once the drive returned.
         if (options.onTurnEnd) {
-          await inflightSettled(deadline);
+          await inflightSettled();
           options.onTurnEnd();
         }
         // The Drive as the turn left it, for the Files panel (best effort: bounded by the invocation's time left).
@@ -2289,7 +2359,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         await code.tellCutOff(lines);
         await notice?.tell(lines, synced);
       }
-      if (!note && resume) stoppedAbove = unworkedAtEnd(lines, heldAtStop(ctx.state()));
+      if (!note && resume) {
+        const { stopped = 0, inCall } = lastStop(ctx.state());
+        const left = unworkedAtEnd(lines, stopped);
+        if (left === 'work') stopSaid = inCall ? undefined : STOPPED_WORK;
+        else if (left) stopSaid = stoppedLine(left);
+      }
       if (note) {
         const summary = summarizeRollout(lines);
         const owed = owedSubmissions(ctx.state(), note.turn.placed, summary);
@@ -2353,13 +2428,13 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
 
       /**
        * With clients attached (options.attach), app-server held after the inbox empties: true once a submission is waiting,
-       * false once no client wants the session or the invocation nears its end (the next drive links again, and takes a
-       * submission that came too late for this one, under its own deadline).
+       * false once no client wants the session or the hold nears its bound (`invocation.holdBy`: the next drive links again,
+       * and takes a submission that came too late for this one).
        */
       const hold = async (): Promise<boolean> => {
         const point = options.attach;
         if (!point) return false;
-        const until = deadline - COMMAND_MARGIN_MS - HOLD_TURN_MS;
+        const until = invocation.holdBy - COMMAND_MARGIN_MS - HOLD_TURN_MS;
         for (;;) {
           if (Date.now() >= until) return false;
           await guard(ctx.refresh());
@@ -2426,10 +2501,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       kept?.close();
       // Whether the link was lost before this drive let go of it (a re-attach), and what the mirror read meanwhile, in the log.
       held.lost = machine.signal.aborted;
-      // The app's tools still running in the Function (an email confirming) settle first, within the invocation: the next drive reads their real outcome, and no retry runs beside them.
+      // The app's tools still running in the Function (an email confirming) settle first, within the drive's deadline (with none, each within its own UNSETTLED_CALLS_MS): the next drive reads their real outcome, and no retry runs beside them.
       // A stopped drive's were told to stop (their signal): each gets HOST_CALL_STOP_MS to settle, as a paid call reads back
       // what its provider charged after its stop, so none is booked after the run's end. Past that, it is let go.
-      await inflightSettled(ctx.signal.aborted ? Date.now() + HOST_CALL_STOP_MS : deadline);
+      await inflightSettled();
       if (held.lost && !ctx.signal.aborted) await journal.flush().catch(() => {});
       // No model step outlives the drive.
       await steps.close();

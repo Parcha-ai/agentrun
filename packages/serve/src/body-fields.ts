@@ -8,11 +8,19 @@
 export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth", "onepassword_token"] as const;
 
 /** A run's start (server.ts runBodyIssues). An inline run takes neither a pinned revision nor pane MCP grants. */
-export const RUN_FIELDS = ["input", "host_scope", "turn_rates", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "host_cap", "limits", "quote_id", "learning", "archil_disk", "computer", "files_from_run", "repo", "project_id", "workflow_first", "hold", "hold_minutes", "pane", "pane_name", "mcp_grants", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "on_model_key_spent", "cap_pricing", "ceiling_usd", "media_program", "github", "egress", "subagents", "model_access"] as const;
+export const RUN_FIELDS = ["input", "host_scope", "turn_rates", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "host_cap", "limits", "quote_id", "learning", "archil_disk", "computer", "command_seconds", "files_from_run", "repo", "project_id", "workflow_first", "hold", "hold_minutes", "pane", "pane_name", "mcp_grants", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "on_model_key_spent", "cap_pricing", "ceiling_usd", "media_program", "github", "egress", "subagents", "model_access", "one_file_system"] as const;
 
 /** What an earlier version took on a start and a message: read over and never refused, for a host that still sends it or
  *  repeats a request that had it. */
 export const PASSED_OVER = ["goal"] as const;
+
+export function commandConflict(body: Record<string, unknown>) {
+  if (body.command_seconds === undefined) return;
+  const conflict = (message: string) => ({ field: "command_seconds", reason: "not_allowed", message });
+  if (body.pane !== undefined) return conflict("command_seconds can't be used with pane.");
+  if ((body.computer as { existing?: unknown } | null)?.existing !== undefined) return conflict("command_seconds can't be used with computer.existing.");
+  if (body.model_access !== undefined) return conflict("command_seconds can't be used on a run whose model sign-in comes from its host.");
+}
 
 /** An agent's definition body (validate.ts definitionBodyIssues): POST /agents, and an inline run's agent. */
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
@@ -46,7 +54,7 @@ export const BODY_FIELDS = {
   createMediaRun: [...MEDIA_REQUIRED, "host_scope", "turn_rates", "labels", "limits", "ceiling_usd", "cap_pricing", "raises"],
   createAgent: DEFINITION_BODY_FIELDS,
   writeWorkspaceDiskFile: ["content"],
-  importWorkspaceDiskFolder: ["from_disk", "from_region", "from_agent_id", "runs", "external", "part", "run_id", "move_id", "dry", "close", "cursor"],
+  importWorkspaceDiskFolder: ["from_disk", "from_region", "from_agent_id", "runs", "external", "to_agent_id", "part", "run_id", "move_id", "dry", "close", "cursor"],
   // A firing's run (trigger_firing) and the launch secrets are taken off the body before RUN_FIELDS check the rest.
   createRun: [...RUN_FIELDS, ...HANDED_SECRET_FIELDS, ...ZONE_FIELDS, "trigger_firing"],
   // An inline run refuses `revision` in words of its own: it runs its external version's revision.
@@ -122,7 +130,7 @@ export const BODY_FIELDS = {
   // sdk/runs.ts events, both feeds.
   sdkRunEvents: SDK_EVENTS_FIELDS,
   cliLearningEvents: SDK_EVENTS_FIELDS,
-  applyTemplate: ["parameters", "grants", "servers", "overrides", "agent_id", "revision", "sha", "dry_run"],
+  applyTemplate: ["parameters", "grants", "servers", "overrides", "agent_id", "revision", "sha", "default_sandbox", "dry_run"],
   // A fal job's price (fal-quote.ts falQuoteBody).
   quoteFalJob: ["endpoint", "input", "price"],
   // A backend's script and a call's answer (remote-script.ts).

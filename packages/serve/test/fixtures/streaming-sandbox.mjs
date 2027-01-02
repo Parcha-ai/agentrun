@@ -15,15 +15,15 @@ const killGroup = (child) => {
   }
 };
 
-/** The computer at `folder` (the run's folder, which /workspace binds), as a claim's computerForClaim answers it. `options`: the fake computer's own. */
-export function streamingSandbox(folder, options) {
+/** The computer at `folder` (the run's folder, which /workspace binds), as a claim's computerForClaim answers it. `home`: the shell's HOME. Other options go to the fake computer. */
+export function streamingSandbox(folder, { home, ...options } = {}) {
   const computer = fakeComputer(folder, options);
   const host = (path) => join(folder, String(path ?? "/workspace").replace(/^\/workspace\/?/, ""));
   const procs = new Map();
   let next = 0;
   computer.overrides["process.start"] = ({ argv, cwd, env }) => {
     const id = `p${(next += 1)}`;
-    const child = spawn(argv[0], argv.slice(1), { cwd: host(cwd), env: { PATH: process.env.PATH, ...env }, detached: true });
+    const child = spawn(argv[0], argv.slice(1), { cwd: host(cwd), env: { PATH: process.env.PATH, ...(home ? { HOME: home } : {}), ...env }, detached: true });
     const proc = { child, argv, out: { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }, exit: undefined, waiters: new Set() };
     const wake = () => { for (const resolve of proc.waiters) resolve(); proc.waiters.clear(); };
     for (const stream of ["stdout", "stderr"]) child[stream].on("data", (chunk) => { proc.out[stream] = Buffer.concat([proc.out[stream], chunk]); wake(); });

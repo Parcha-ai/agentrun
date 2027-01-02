@@ -9,9 +9,21 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, ut
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { after } from "node:test";
+import { MadeBrowsers } from "../dist/create-requests.js";
 import { computerNameFor } from "../dist/provider.js";
 import { BROWSERBASE_KEY, BROWSERBASE_URL, fakeBrowserbase, fakeKernel, KERNEL_KEY, KERNEL_URL } from "./fake-browser.mjs";
 import { API, fakeOrgoApi, fakeOrgoChannel, KEY, WORKSPACE } from "./fake-orgo.mjs";
+
+test("browser creates remember the newest requests and evict the oldest first", () => {
+	const made = new MadeBrowsers(2);
+	made.set("first", "a");
+	made.set("second", "b");
+	assert.equal(made.get("first"), "a");
+	made.set("third", "c");
+	assert.equal(made.has("first"), false);
+	assert.equal(made.get("second"), "b");
+	assert.equal(made.get("third"), "c");
+});
 
 const scratch = mkdtempSync(join("/tmp", "once-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));

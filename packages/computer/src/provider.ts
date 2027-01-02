@@ -663,6 +663,14 @@ export type ReleaseHow = "stop" | "delete" | "detach";
  * deletes it only where no later claim has taken it. A provider with no persistence has no agent's computer to fence.
  */
 export interface ReleaseContext extends CallContext {
+	/** A shared mount only: delete without waiting for the disk or waking the machine. */
+	withoutSave?: true;
+	/** The claim confirmed loss of this sandbox's exclusive mount. Check in and delete without another sync. */
+	mountLost?: true;
+	/** Once for a missed save, even where deletion succeeds. */
+	onUnsaved?: (failure: { code: ComputerErrorCode | "stopped_at_once"; left: boolean }, deadline?: Date) => void;
+	/** Only a confirmed save can take back an earlier failure. An absent machine cannot. */
+	onSaved?: () => void;
 	/** A mounted run's delete can wait for its owner after checkin and before the machine goes. */
 	afterCheckin?: () => Promise<void>;
 	claim?: ComputerClaim;
@@ -685,8 +693,14 @@ export interface CdpTarget {
 	maxMessageBytes?: number;
 }
 
+/** A refused save or a missing sync server offers a check of the exclusive mount on
+ *  that same connection. A save that lands clears earlier evidence of a lost mount. */
+export type MountWatch = (missing?: (signal: AbortSignal) => Promise<boolean>) => Promise<void>;
+
 /** A live connection to a computer's daemon. */
 export interface ComputerConnection {
+	/** Only on a connection that saves an exclusive mounted folder. */
+	watchMount?(watch: MountWatch): void;
 	client: ComputerClient;
 	hello: HelloResult;
 	close(): Promise<void>;
@@ -812,7 +826,7 @@ export interface ComputerProvider {
 	 * `labels` (RUN_LABEL among them): any other machine is refused and left as it is. ok is proof that it is gone: none
 	 * found twice running, before or after the delete. None found once and then one there is no answer: code not_ready.
 	 */
-	releaseById?(id: string, labels: Record<string, string>, context?: CallContext): Promise<Result<void>>;
+	releaseById?(id: string, labels: Record<string, string>, context?: ReleaseContext): Promise<Result<void>>;
 	/**
 	 * Sets the deadline to now + ttlMs: never earlier than the current deadline, never past created + maxLifetimeMs. A
 	 * ttlMs that would move it earlier, or past that cap, is refused in words with the deadline unchanged: an extend

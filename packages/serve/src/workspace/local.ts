@@ -824,12 +824,16 @@ const REMOVE_STARTS = 5;
  *  is not: the removal throws (never `force`, which would take that for a folder already gone), and the next one
  *  finishes it. Where something was not there any more, the next one is this call's own, from the look on, up to
  *  REMOVE_STARTS in all. The walk begins at `under` (the server's data folder), so a link above the folder is not followed
- *  either, nor one in the folder's own place (ESCAPE). */
+ *  either (ESCAPE). A link in the folder's own place is removed as the link it is: what it names stays. */
 export async function removeFolderHeld(folder: string, under: string): Promise<void> {
   for (let start = 1; ; start++) {
-    if (!(await lstat(folder).then(() => true, (error: unknown) => (errno(error) === "ENOENT" ? false : Promise.reject(error))))) return;
+    const found = await lstat(folder).catch((error: unknown) => (errno(error) === "ENOENT" ? undefined : Promise.reject(error)));
+    if (!found) return;
+    const names = relative(under, folder).split(sep);
     try {
-      return await new LocalWorkspace(under, {}).remove(relative(under, folder).split(sep).join("/"), { recursive: true });
+      const data = new LocalWorkspace(under, {});
+      if (found.isSymbolicLink()) return await data.inFolder(names.slice(0, -1).join("/"), (parent) => unlink(parent.at(names.at(-1)!)));
+      return await data.remove(names.join("/"), { recursive: true });
     } catch (error) {
       // What another process removed meanwhile (a run that has just ended clears its own files) is what was asked for.
       if (!(error instanceof WorkspaceError && error.code === "NOT_FOUND") || start === REMOVE_STARTS) throw error;

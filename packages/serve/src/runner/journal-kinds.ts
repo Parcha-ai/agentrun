@@ -22,7 +22,9 @@ export const PANE_TURN = "agentrun.pane.turn";
 /** A CLI run's turn is over and the run holds for a client attached to its session (adapter-loop.ts holdForClients): written
  *  once as the hold starts, on the root, never for a run no client holds, and never before a client's first message. The run's
  *  view serves the turn's answer as its result while no turn started and no end came since (store-view.ts). Data only
- *  (`{at}`): neither a call nor a message, so readers pass over it. */
+ *  (`{at, takesWakes?}`): neither a call nor a message, so readers pass over it. `takesWakes`, in a run
+ *  that ever set one or started a worker: whether its own wakes may open it once it pauses (going-on.ts restTakesWakes); a
+ *  client's stop of a turn that is over writes the hold anew with `false`. */
 export const HOLD_TURN = "agentrun.turn.held";
 
 /** The workspace disk's instruction layers an open-egress pane started with (pane-loop.ts): `{workspace?, agent?}` as
@@ -450,9 +452,15 @@ export interface TurnRecordData {
   /** On an `interrupted` turn: a person's stop ended it (a client's Esc, or a stop or cancel of the run), never the
    *  harness on its own. What it had written is told the model with its next message (loop/computer-notes.ts). */
   readonly byPerson?: true;
+  /** Beside `byPerson`: no person sent that stop, the run's host or its lead did, or the host paused the run. The first mark
+   *  then says only that a stop ended the turn, as a runner of an earlier build reads it. */
+  readonly byOthers?: true;
   /** The messages in the conversation, by the ids their session holds them under, that no request had carried as a stop
    *  ended this turn: each is a turn of its own, for a claim that comes after the one that saw the stop too. */
   readonly givenBack?: readonly string[];
+  /** On an `interrupted` turn a client's Esc ended: when it was pressed (team-person-stop.ts). An Esc writes no command
+   *  row, so this is what tells it from a turn the harness cut on its own. */
+  readonly escapedAt?: number;
   /** "length" when its adapter's turn_end said the model's output limit cut the turn: kept here as well as on the turn's
    *  last model message, since a turn cut before it said anything has none. Absent otherwise. */
   readonly cut?: "length";
@@ -643,8 +651,7 @@ export interface EndData {
   /** A stop or a cancel of the run made this end, so the calls an abort cut since the end before were cut by it. pi's
    *  results say only that they were aborted. */
   readonly stopped?: true;
-  /** On pi's stopped end, and one written with no loop at work (runner.ts endStopped): a person sent the stop, not the
-   *  run's host or its lead. Absent: not known. */
+  /** On a stopped end: a person sent the stop, not the run's host or its lead. Absent: not known. */
   readonly byPerson?: true;
   /** On the same ends, a cancel's never: the run was at work when it was stopped, so its open turn is over. Absent: it rested, by its
    *  record (turn-messages.ts restsAtPause), or it is not known; what stood in its conversation then stays as it was. */
@@ -667,10 +674,10 @@ export interface EndData {
    *  Served as the run's error's details.reason, said on the runner's run_ended line as `cause`. Absent on an end of a run that did
    *  not fail, and on one written before it was kept. */
   readonly cause?: FailureCause;
-  /** On the failed end of a turn that lost its runner too many times in a row, with no stop of a person's waiting
-   *  (runner.ts lostEnded), and on no other end:
-   *  served as the run's error's details.runner_lost, which tells it from the other `platform` ends. */
+  /** The runner loss guard ended this turn. On a failed run this also supplies error.details.runner_lost. */
   readonly runnerLost?: true;
+  /** Session request that opened the lost turn. Settle it without carrying it into the next prompt. */
+  readonly lostInput?: string;
   /** `output_limit` (loop-contract's OUTPUT_LIMIT): the answer the run ended on was cut at the model's output limit
    *  (loop.ts cutOf), an ended end's (a failed one's, written before such a run ended on its answer). `cap_cut`
    *  (CAP_CUT): the answer the run would end on was cut at the output its cap left it (cutOf `cap`), a failed end's, in
@@ -684,7 +691,7 @@ export interface EndData {
   /** On a stopped end: the turn broke off by itself, or reached its model login's plan limit, seen by the claim that ran it,
    *  and nobody stopped it: a wake the run set on itself may open it (store/own-wake.ts opensAt). Absent: not known, so none. */
   readonly brokeOff?: true;
-  /** With `brokeOff`: the turn ended as its computer was refused, past its tries. It is no wake that got no answer. */
+  /** On a stopped end: the turn ended as its computer could not be started, past its tries. It is no wake that got no answer. */
   readonly noComputer?: true;
   /** On a stopped end: the turn broke off by itself, seen by the claim that ran it, and nobody stopped it, whether or not a wake
    *  may open it (`brokeOff`): what the run's read says (store-view.ts). Absent: not known. */

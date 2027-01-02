@@ -3,10 +3,11 @@
 // with no news, or its agent was archived while it slept; and `wake_held`: its turn was interrupted or broke off, and
 // no wake of its own opens it until a person writes. All read from the triggers at each
 // answer, never kept with the run's view or its listing: a wake is set, removed or spent with no change of the run.
+import { originOf } from "./timeline/index.js";
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
-import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
+import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, WAKE_WORDS, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
 import { hostKeptUntil, WAKE_UNDELIVERED, wakeEnds } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import { type FiringRow, TOLD_AT_NEXT_OPENING, type TriggerRow } from "./store/store.js";
@@ -117,7 +118,7 @@ async function shownWakes(store: WakesRead, wakes: TriggerRow[], runs: readonly 
   const held = new Set(wakes.filter((row, i) => !open[i] && cutShort.has(runOf(row)) && stands(row, waiting.has(row.id))).map(runOf));
   // A wake dropped while its run was held was missed too.
   const ran = new Set([...completed, ...hostStopped, ...runs.filter(brokeOff).map((run) => String(run.run_id))]);
-  const [next, missed] = await Promise.all([nextWakes(rows.filter((row) => row.disabled === null), due, cut), missedWakes(store, wakes.filter((row) => ran.has(runOf(row))), due, cut)]);
+  const [next, missed] = await Promise.all([nextWakes(rows.filter((row) => row.disabled === null), due, cut), missedWakes(store, wakes, due, cut, ran)]);
   return new Map([...new Set([...next.keys(), ...missed.keys(), ...held])].map((id) => [id, { ...(next.has(id) ? { wake: next.get(id)! } : {}), ...(missed.has(id) ? { wake_missed: missed.get(id)! } : {}), ...(held.has(id) ? { wake_held: true as const } : {}) }]));
 }
 
@@ -209,7 +210,25 @@ export const overAt = ({ attrs, at }: FiringRow): number => { const over = (attr
 /** When the last message was written to run `runId`, a person's or a wake's; 0 for none. */
 const lastSaid = (commands: Awaited<ReturnType<Store["commands"]>>): number =>
   commands.reduce((last, one) => (typeof (one.body as { message_id?: unknown } | null)?.message_id === "string" && one.refused === null ? Math.max(last, one.createdAt) : last), 0);
-export const saidAt = async (store: Pick<Store, "commands">, runId: string): Promise<number> => lastSaid(await store.commands(runId, 0));
+/** The last message from a wake of this run. When the run has removed the wake, its message still
+ *  opens with the server's own words (routes/run-commands.ts endWoken). */
+export async function lastWakeAt(store: Pick<Store, "commands" | "triggers">, runId: string, wakes: ReadonlyMap<string, unknown>): Promise<number> {
+  let last = 0;
+  for (const command of (await store.commands(runId, 0)).reverse()) {
+    if (command.refused !== null || command.createdAt <= last) continue;
+    const body = command.body as { message_id?: unknown; origin?: unknown; text?: unknown } | null;
+    if (typeof body?.message_id !== "string") continue;
+    const origin = originOf(body.origin);
+    if (origin?.kind !== "trigger") continue;
+    if (!wakes.has(origin.trigger_id)) {
+      if (origin.owner || !["schedule", "github", "connection", "run"].includes(origin.source)) continue;
+      if (typeof body.text !== "string" || !body.text.startsWith(WAKE_WORDS)) continue;
+      if (await store.triggers.get(origin.trigger_id)) continue;
+    }
+    last = command.createdAt;
+  }
+  return last;
+}
 /** The workers whose news `firing` of a team's wake held as it ended with no turn, with all that ended with it (triggers.ts
  *  workersIn). Another wake's firings may keep what came from outside, so nobody is read from them. */
 const workersOf = ({ attrs }: FiringRow): string[] => {
@@ -231,7 +250,7 @@ function newer(one: Came, other: Came | undefined): boolean {
  *  was given up since the last message, whichever firing of the team's wake held it. One that waited for a pull request
  *  and heard nothing has no firing: its time, and its end, are its last time. One its agent's archive turned off ended with that
  *  archive, unless its wait was over by then. */
-async function missedWakes(store: WakesRead, rows: readonly TriggerRow[], waiting: readonly FiringRow[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, MissedWake>> {
+async function missedWakes(store: WakesRead, rows: readonly TriggerRow[], waiting: readonly FiringRow[], cut: (runId: string) => Promise<RunCut>, ran: ReadonlySet<string>): Promise<Map<string, MissedWake>> {
   const newest = new Map<string, Came>();
   /** The firings of each run's team wake. */
   const teams = new Map<string, readonly FiringRow[]>();
@@ -248,9 +267,14 @@ async function missedWakes(store: WakesRead, rows: readonly TriggerRow[], waitin
   }));
   const missed = new Map<string, MissedWake>();
   await Promise.all([...newest].map(async ([runId, { row, at, firing, endedAt = at, reason = "" }]) => {
+    // At a pause show only a wake the run accepted and then refused.
+    const paused = !ran.has(runId);
+    if (paused && firing?.status !== "skipped") return;
+    if (firing && !noTurn(firing)) return;
     const commands = await store.commands(runId, 0);
     if (firing) {
-      if (!noTurn(firing)) return;
+      if (paused && !commands.some(one =>
+        one.refused !== null && one.refused === firing.reason && one.takenAt === overAt(firing))) return;
       // News of a team keeps when it was given up. Of any other, its trigger says when it was put to rest, its own bound when
       // it was given up. An agent's archive put none of these to rest.
       const restedAt = agentArchived(row) ? NaN : Date.parse(String((row.disabled as { at?: unknown } | null)?.at));

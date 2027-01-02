@@ -212,12 +212,11 @@ test("Mode 2: two first starts of one inline agent at once place their files tog
   }
 });
 
-test("Mode 2: starts at once share the server's copy slots: at most PLACE_CONCURRENCY files are copied into run folders at a time, across every start, and each start's files all land", { timeout: 120_000 }, async (t) => {
-  // Archil's S3 gateway resets HTTP/2 streams (NGHTTP2_ENHANCE_YOUR_CALM) when 3 or more 10 MiB writes are in flight on
-  // the server's one connection to it, measured live: the limit is the server's, not each start's.
+test("Mode 2: starts at once share the server's copy slots: at most PLACE_COPIES_MAX files are copied into run folders at a time, across every start, and each start's files all land", { timeout: 120_000 }, async (t) => {
+  // The limit is the server's, not each start's: its one connection to Archil carries every start's writes.
   const { api, disks, store, upload } = await split(t);
-  const { PLACE_CONCURRENCY } = await import("../dist/uploads-archil.js");
-  assert.equal(PLACE_CONCURRENCY, 2);
+  const { PLACE_COPIES_MAX } = await import("../dist/uploads-archil.js");
+  assert.equal(PLACE_COPIES_MAX, 3);
   const ids = { one: [], two: [] };
   for (const [run, list] of Object.entries(ids)) for (let i = 0; i < 5; i++) list.push((await upload(`${run}/f${i}.txt`, Buffer.from(`${run} ${i}`))).file_id);
   const saved = await whenFree(() => api("POST", "/agents", agent("mode2-slots", { tools: ["read"] })));
@@ -240,12 +239,267 @@ test("Mode 2: starts at once share the server's copy slots: at most PLACE_CONCUR
   const [one, two] = await Promise.all(["one", "two"].map((run) => api("POST", "/agents/mode2-slots/runs", { input: { content: `Run ${run}.` }, file_ids: ids[run] })));
   assert.equal(one.status, 202, JSON.stringify(one.body));
   assert.equal(two.status, 202, JSON.stringify(two.body));
-  assert.equal(most, PLACE_CONCURRENCY, `at most ${PLACE_CONCURRENCY} copies in flight across both starts, and that many used: ${most}`);
+  assert.equal(most, PLACE_COPIES_MAX, `at most ${PLACE_COPIES_MAX} copies in flight across both starts, and that many used: ${most}`);
   for (const [run, started] of [["one", one], ["two", two]]) {
     const runId = started.body.run_id;
     const launch = readLaunchBody((await store.runs.launch(runId)).body);
     for (let i = 0; i < 5; i++) assert.equal(Buffer.from(disks.get(launch.archilDisk.diskId).files.get(`${runKey("mode2-slots", runId)}/inputs/${run}/f${i}.txt`) ?? "").toString("utf8"), `${run} ${i}`);
   }
+});
+
+/** The server's placing alone (no server, no runner) over the Archil fake, every write of a file into a run's folder held
+ *  until the test answers it, so nothing here waits on a clock: `copies` holds each write in the order it began.
+ *  `start(run, sizes)`: a start of one file per size, its uploads made; it resolves once the start has asked for its copy
+ *  slots (or has them), with `placed` (what the placing answers, an error too), `cancel()` and `runOut()` (its time
+ *  limit). */
+async function heldPlacing(t) {
+  const { archilUploads, PLACE_LARGE_OVER_BYTES } = await import("../dist/uploads-archil.js");
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "uploads-slots-"));
+  const store = await openSqliteStore({ dataDir: dir });
+  const copies = [];
+  const marked = [];
+  const disks = new Map();
+  const diskOf = (id) => {
+    if (!disks.has(id)) disks.set(id, Object.assign(new FakeArchilDisk(), { id }));
+    const disk = disks.get(id);
+    return new Proxy(disk, {
+      get(target, name) {
+        const value = Reflect.get(target, name, target);
+        if (typeof value !== "function") return value;
+        if (name !== "putObject") return value.bind(target);
+        return async (key, body) => {
+          const copy = /\/runs\/([^/]+)\/work\/inputs\/[^/]+$/.exec(key);
+          if (copy) {
+            const held = { run: copy[1], large: body.length > PLACE_LARGE_OVER_BYTES, done: false };
+            const answered = new Promise((resolve, reject) => (held.answer = (error) => {
+              held.done = true;
+              if (error) reject(error);
+              else resolve();
+            }));
+            copies.push(held);
+            await answered;
+          }
+          await value.call(target, key, body);
+          const mark = /\/runs\/([^/]+)$/.exec(key);
+          if (mark && key.startsWith("files/")) marked.push(mark[1]);
+        };
+      },
+    });
+  };
+  // The time limit of each start's placing, run out by the test: its number is one no other wait here uses.
+  const LIMIT_MS = 61_234;
+  const limits = [];
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    if (ms !== LIMIT_MS) return timeout(ms);
+    const limit = new AbortController();
+    limits.push(limit);
+    return limit.signal;
+  });
+  const starts = [];
+  const removals = [];
+  // Whatever a row leaves held is answered, and every removal ended, before the store closes.
+  t.after(async () => {
+    let over = false;
+    const all = Promise.allSettled(starts).then(() => Promise.allSettled(removals)).then(() => (over = true));
+    await until(() => {
+      for (const copy of copies) if (!copy.done) copy.answer();
+      return over;
+    }, "every start ended");
+    await all;
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await saveArchilSettings(store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+  const control = archilControlFetch({ region: REGION });
+  const files = archilUploads({ store, sealKey: undefined, env: { ARCHIL_API_KEY: FAKE_ARCHIL }, control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: ({ disk }) => diskOf(disk) }, placeTimeoutMs: LIMIT_MS });
+  const uploads = await files.here(true);
+  const start = async (run, sizes) => {
+    const ids = [];
+    for (const [i, size] of sizes.entries()) ids.push((await (await uploads.take(new URLSearchParams({ path: `${run}-${i}` }), "application/octet-stream", [Buffer.alloc(size, 1)])).commit()).file.file_id);
+    const cancel = new AbortController();
+    const state = { done: false };
+    const placed = files.place(run, `agent-${run}`, { input: { content: "x" }, title: "x", place: { mode: "runner" }, files: ids }, { signal: cancel.signal, settling: (removal) => removals.push(removal) })
+      .then((answer) => answer, (error) => error)
+      .finally(() => (state.done = true));
+    const limit = limits.at(-1);
+    starts.push(placed);
+    await until(() => marked.filter((one) => one === run).length === sizes.length, `${run}'s files are marked`);
+    await turns();
+    return { placed, state, cancel: () => cancel.abort(new Error("cancelled (a test's)")), runOut: () => limit.abort(new DOMException("out of time", "TimeoutError")) };
+  };
+  /** The writes of `run`'s files not answered yet. */
+  const open = (run) => copies.filter((copy) => copy.run === run && !copy.done);
+  /** Every write not answered yet: how many, and how many of them large ones. */
+  const unanswered = () => {
+    const out = copies.filter((copy) => !copy.done);
+    return [out.length, out.filter((copy) => copy.large).length];
+  };
+  return { start, open, copies, unanswered, small: 10, large: PLACE_LARGE_OVER_BYTES + 1, limitBytes: PLACE_LARGE_OVER_BYTES };
+}
+
+/** A few turns of the event loop: whatever waits on nothing but them has happened. */
+async function turns() {
+  for (let i = 0; i < 25; i++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+/** Turns of the event loop until `check` holds; `what` fails after 5 s of them. */
+async function until(check, what) {
+  for (const end = Date.now() + 5_000; !check() && Date.now() < end; ) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(check(), what);
+}
+
+const placedOk = (answer) => assert.equal(answer.launch?.filesPlaced, true, String(answer));
+
+test("Mode 2 copy slots: with another start's large copies held open, a start's small files are copied and it answers", { timeout: 60_000 }, async (t) => {
+  const { start, open, unanswered, small, large, limitBytes } = await heldPlacing(t);
+  // Two large starts: one start alone copies only two files at once.
+  const big = await start("big", [large, large, large]);
+  await start("more", [large, large]);
+  assert.deepEqual(unanswered(), [2, 2], "two large copies at once over both, the others wait: the third slot is no large file's");
+  // A file of exactly the limit is a small one.
+  const quick = await start("quick", [small, limitBytes]);
+  for (let i = 0; i < 2; i++) {
+    await until(() => open("quick").length === 1, "a small file is copied beside the large ones");
+    open("quick")[0].answer();
+  }
+  placedOk(await quick.placed);
+  assert.equal(big.state.done, false);
+  assert.deepEqual(unanswered(), [2, 2], "the large copies were held all along");
+});
+
+test("Mode 2 copy slots: with small copies coming all the time, a large one still gets its turn, in the order it asked", { timeout: 60_000 }, async (t) => {
+  const { start, open, small, large } = await heldPlacing(t);
+  // Every slot a small one's, and more small ones asking before and after the large one.
+  for (const run of ["s1", "s2", "s3", "s4"]) await start(run, [small]);
+  await start("big", [large]);
+  await start("s5", [small]);
+  open("s1")[0].answer();
+  await until(() => open("s4").length === 1, "the one that asked before it goes first");
+  assert.equal(open("big").length, 0);
+  open("s2")[0].answer();
+  await until(() => open("big").length === 1, "then the large one, before the small one that asked after it");
+  assert.equal(open("s5").length, 0);
+  // Both large slots taken: a third large one is passed by small ones, and takes the slot a large one leaves.
+  await start("big2", [large]);
+  open("s3")[0].answer();
+  await until(() => open("s5").length === 1, "the small one that asked before big2");
+  open("s4")[0].answer();
+  await until(() => open("big2").length === 1, "the second large one");
+  await start("big3", [large]);
+  await start("s6", [small]);
+  open("s5")[0].answer();
+  await until(() => open("s6").length === 1, "a small one passes a large one while two large copies run");
+  assert.equal(open("big3").length, 0);
+  await start("s7", [small]);
+  open("big")[0].answer();
+  await until(() => open("big3").length === 1, "the large one that waited takes the slot, not the small one that came after it");
+  assert.equal(open("s7").length, 0);
+});
+
+test("Mode 2 copy slots: across starts at most PLACE_COPIES_MAX files are copied at a time, at most PLACE_LARGE_COPIES_MAX of them large, and every start's files land", { timeout: 60_000 }, async (t) => {
+  const { PLACE_COPIES_MAX, PLACE_LARGE_COPIES_MAX } = await import("../dist/uploads-archil.js");
+  assert.deepEqual([PLACE_COPIES_MAX, PLACE_LARGE_COPIES_MAX], [3, 2]);
+  const { start, copies, unanswered, small, large } = await heldPlacing(t);
+  const all = [];
+  for (const run of ["one", "two", "three"]) all.push(await start(run, [large, large, small, small]));
+  const most = [0, 0];
+  while (all.some((one) => !one.state.done)) {
+    await turns();
+    unanswered().forEach((count, i) => (most[i] = Math.max(most[i], count)));
+    copies.find((copy) => !copy.done)?.answer();
+  }
+  assert.deepEqual(most, [PLACE_COPIES_MAX, PLACE_LARGE_COPIES_MAX]);
+  assert.equal(copies.length, 12);
+  for (const one of all) placedOk(await one.placed);
+});
+
+test("Mode 2 copy slots: a small copy that hangs until its start's time limit gives its slot back then, its write still unanswered", { timeout: 60_000 }, async (t) => {
+  const { start, open, unanswered, small, large } = await heldPlacing(t);
+  await start("big", [large, large]);
+  const hung = await start("hung", [small]);
+  const next = await start("next", [small]);
+  assert.equal(open("next").length, 0, "the one slot left is the hung copy's");
+  hung.runOut();
+  const refused = await hung.placed;
+  assert.match(refused.message, /took longer than 61\.234 s/);
+  await until(() => open("next").length === 1, "the slot is given back");
+  assert.equal(open("hung").length, 1, "its write was never answered");
+  open("next")[0].answer();
+  placedOk(await next.placed);
+  assert.deepEqual(unanswered(), [3, 2]);
+});
+
+test("Mode 2 copy slots: a start whose copy fails, or that is cancelled, gives back its slot", { timeout: 60_000 }, async (t) => {
+  const { start, open, small, large } = await heldPlacing(t);
+  await start("big", [large, large]);
+  const failing = await start("failing", [small]);
+  const cancelled = await start("cancelled", [small]);
+  open("failing")[0].answer(Object.assign(new Error("refused (a test's)"), { status: 403 }));
+  assert.equal((await failing.placed).code, "upstream_failed");
+  await until(() => open("cancelled").length === 1, "the failed copy's slot");
+  const next = await start("next", [small]);
+  cancelled.cancel();
+  assert.match(String(await cancelled.placed), /cancelled \(a test's\)/);
+  await until(() => open("next").length === 1, "the cancelled start's slot");
+  open("next")[0].answer();
+  placedOk(await next.placed);
+  // A large copy that fails gives its slot back too.
+  const big2 = await start("big2", [large]);
+  assert.equal(open("big2").length, 0);
+  open("big")[0].answer(Object.assign(new Error("refused (a test's)"), { status: 403 }));
+  await until(() => open("big2").length === 1, "the failed large copy's slot");
+  open("big2")[0].answer();
+  placedOk(await big2.placed);
+});
+
+test("Mode 2 copy slots: of stopped starts at most PLACE_LEFT_MAX small writes are left unanswered without a slot, and a large write keeps its slot until it is answered", { timeout: 60_000 }, async (t) => {
+  const { PLACE_LEFT_MAX, PLACE_COPIES_MAX } = await import("../dist/uploads-archil.js");
+  assert.equal(PLACE_LEFT_MAX, 2);
+  const { start, open, unanswered, small, large } = await heldPlacing(t);
+  const big = await start("big", [large, large]);
+  const hung = [];
+  for (const run of ["h1", "h2", "h3"]) hung.push(await start(run, [small]));
+  const next = await start("next", [small]);
+  for (const [i, run] of ["h1", "h2", "h3"].entries()) {
+    await until(() => open(run).length === 1, `${run} has the slot`);
+    hung[i].runOut();
+    await hung[i].placed;
+    await turns();
+  }
+  assert.equal(open("next").length, 0, "the third one keeps its slot");
+  assert.deepEqual(unanswered(), [PLACE_COPIES_MAX + PLACE_LEFT_MAX, 2], "the most that are ever unanswered at once");
+  open("h3")[0].answer();
+  await until(() => open("next").length === 1, "and gives it back once answered");
+  open("next")[0].answer();
+  placedOk(await next.placed);
+  // A stopped start's large writes: still in flight, so no other large one starts beside them. The hung small ones are
+  // answered first, so the bound on writes left out is not what keeps these slots.
+  open("h1")[0].answer();
+  open("h2")[0].answer();
+  await turns();
+  const big2 = await start("big2", [large]);
+  big.cancel();
+  await big.placed;
+  await turns();
+  assert.equal(open("big2").length, 0);
+  assert.equal(unanswered()[1], 2);
+  open("big")[0].answer();
+  await until(() => open("big2").length === 1, "its slot, once the write is answered");
+  open("big2")[0].answer();
+  placedOk(await big2.placed);
+});
+
+test("Mode 2 copy slots: a file of unknown size counts as large", async () => {
+  const { copySlots } = await import("../dist/uploads-archil.js");
+  const copying = copySlots();
+  const begun = [];
+  const hold = (size, name) => void copying(size, new AbortController().signal, () => new Promise(() => begun.push(name)));
+  hold(undefined, "unknown");
+  hold(Number.NaN, "not a number");
+  hold(-1, "under none");
+  hold(0, "empty");
+  assert.deepEqual(begun, ["unknown", "not a number", "empty"]);
 });
 
 test("Mode 2 retention: a run deleted (its tombstone kept) no longer keeps its uploads, while a run that is there still does", { timeout: 120_000 }, async (t) => {

@@ -7,12 +7,17 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { Harness } from "@earendil-works/pi-durable";
 import { WebSocket } from "ws";
+import { findCodex } from "../../run-adapters-codex/dist/binary.js";
+import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
-import { agent, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { agent, jsonLines, scratch, serve, startInProcessRunner, withEnv, wholeLines } from "./support.mjs";
+import { journalRecords } from "../dist/runner/journal-reader.js";
 import { MESSAGE_CHECK_FLOOR } from "../dist/runner/presence.js";
 import { Channel } from "../dist/runner/run-channel.js";
 import { RUNNER_STALE_MS } from "../dist/store/store.js";
@@ -58,7 +63,8 @@ export async function modelFor(t, usage, more = {}) {
   return { url: gateway.url, bodies: async () => gateway.requests.filter(({ method }) => method === "POST").map(({ body }) => body) };
 }
 
-/** The same model in the process, for pi, whose sandbox stand-in runs beside one alone: each request is a line in a file. */
+/** The same model in the process, for pi, whose sandbox stand-in runs beside one alone: each request is a line in a file,
+ *  read once it is whole. */
 export async function fauxFor(t) {
   const dir = await scratch(t);
   const [model, asked] = [join(dir, "model.mjs"), join(dir, "asked.jsonl")];
@@ -75,7 +81,7 @@ export default function reply({ messages }, faux) {
   });
 }
 `);
-  return { faux: model, bodies: async () => (await readFile(asked, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
+  return { faux: model, bodies: async () => wholeLines(await readFile(asked, "utf8")).map((line) => JSON.parse(line)) };
 }
 
 /** A client on the attach route of the run, once the run's front is handed over. */
@@ -97,6 +103,16 @@ export async function dial(t, { url, token, store }, id, cli, headers = {}) {
     if (Date.now() > end) assert.fail("the route never took the client");
   }
 }
+
+// This checkout's version is under the floor of a client's messages: its runner's row says a release's.
+const runnerForSteers = async ({ data }) => {
+  const db = await storeOf(data);
+  const [other, set] = ["NEW.version <> '0.1.0-beta.570'", "UPDATE runners SET version = '0.1.0-beta.570'"];
+  await onWrite(db, "released_put", "INSERT ON runners", other, `${set} WHERE runner = NEW.runner`);
+  await onWrite(db, "released_beat", "UPDATE OF version ON runners", other, `${set} WHERE runner = NEW.runner`);
+  await db.exec(set);
+  await db.close();
+};
 
 /** Each session a terminal joins: its server's environment and its agent, and its terminal's two frames. `say` sends a
  *  message and answers once the run took or refused it; `stop` sends the stop and answers once it is answered. */
@@ -136,15 +152,7 @@ export const SUBJECTS = {
       };
     },
     agent: { harness: "codex" },
-    // This checkout's version is under the floor of a client's messages: its runner's row says a release's.
-    served: async ({ data }) => {
-      const db = await storeOf(data);
-      const [other, set] = ["NEW.version <> '0.1.0-beta.570'", "UPDATE runners SET version = '0.1.0-beta.570'"];
-      await onWrite(db, "released_put", "INSERT ON runners", other, `${set} WHERE runner = NEW.runner`);
-      await onWrite(db, "released_beat", "UPDATE OF version ON runners", other, `${set} WHERE runner = NEW.runner`);
-      await db.exec(set);
-      await db.close();
-    },
+    served: runnerForSteers,
     join: async (client) => {
       let next = 0;
       const ask = async (method, params) => {
@@ -186,6 +194,24 @@ export const SUBJECTS = {
     },
     stopped: undefined,
     ends: ({ message }) => message?.type === "agent_settled",
+  },
+};
+
+/** The sessions with sub-agents of their own, on their real programs: how the model starts one, given `task`. Codex's
+ *  terminal stops its main thread alone while they work, as Codex's own does (docs/codex-attach.md): there the stop is the
+ *  run's own, `byRun`, which ends them all. */
+const pinned = verifyCodexBinary(findCodex());
+/** A shared server runs Codex's own code mode in a jail alone, and this suite's on Postgres has none: there, a model without it. */
+const HELPED_MODEL = onPostgres ? "gpt-6-classic-test" : "gpt-6.1-sol";
+export const HELPED = {
+  "Claude Code": {
+    ...SUBJECTS["Claude Code"], id: "claude-agent",
+    spawn: (task) => ({ name: "Agent", input: { description: "helper", prompt: task, subagent_type: "general-purpose" } }),
+  },
+  Codex: {
+    ...SUBJECTS.Codex, id: "codex", byRun: true, skip: pinned instanceof Error && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== "1" && pinned.message,
+    env: ({ url }) => ({ AGENT_MODEL_BASE_URL: url, AGENT_MODEL: HELPED_MODEL, AGENT_MODEL_API_KEY: KEY, AGENT_MODEL_PRICE: "1,2,0.5" }),
+    spawn: (task) => ({ namespace: "collaboration", name: "spawn_agent", input: { task_name: "helper", message: task, fork_turns: "none" } }),
   },
 };
 
@@ -265,6 +291,40 @@ export async function lost({ server: { store, data }, id }) {
   return epoch;
 }
 
+/** The next runner waits until the stop is written. */
+export async function takenOver(t, talk) {
+  const { server: { store }, id } = talk;
+  const { epoch } = await store.runs.get(id);
+  let released = false;
+  let held = false;
+  const release = () => { released = true; };
+  t.after(release);
+  const { open } = Harness;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open.apply(Harness, args);
+    const { root } = harness;
+    harness.root = async (...asked) => {
+      if ((await store.runs.get(id)).epoch > epoch + 1 && (await store.agentAttaches.of(id)).length > 0) {
+        held = true;
+        await until(() => released, "the next runner released", 90_000);
+      }
+      return root.apply(harness, asked);
+    };
+    return harness;
+  });
+  await lost(talk);
+  await until(() => held, "the next runner opened the session", 90_000);
+  return release;
+}
+
+/** The run's entries by their kind, in order. */
+export async function recordOf({ server: { data }, id }) {
+  const db = await storeOf(data);
+  const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ? ORDER BY id", id);
+  await db.close();
+  return rows.map(({ record }) => JSON.parse(record).kind).join(" ");
+}
+
 /** How many of the run's entries hold `words`, but for the message as it was handed over. */
 export async function heldIn({ server: { data }, id }, words) {
   const db = await storeOf(data);
@@ -292,17 +352,49 @@ export const AS_CODEX = { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_STEER: "next
  *  runner's own options. */
 export const onRunners = (t, subject, more, runner = {}) => {
   let server, close;
-  const on = { quiet: false };
-  const { expose } = Channel.prototype;
-  t.after(() => { Channel.prototype.expose = expose; });
+  const on = { quiet: false, had: 0 };
+  const { expose, call } = Channel.prototype;
+  t.after(() => Object.assign(Channel.prototype, { expose, call }));
   Channel.prototype.expose = function (name, target) {
-    return expose.call(this, name, name !== "runner" || typeof target !== "function" ? target : (method, args, ...rest) => (on.quiet && method === "clients" && args[0] === false ? undefined : target(method, args, ...rest)));
+    return expose.call(this, name, name !== "runner" || typeof target !== "function" ? target : (method, args, ...rest) => {
+      if (on.quiet && method === "clients" && args[0] === false) return undefined;
+      const answer = target(method, args, ...rest);
+      if (on.sending && method === "flush") return on.sending(answer);
+      if (!on.ending || method !== "drainModelReports") return answer;
+      return Promise.resolve(answer).then(async (read) => { on.ending.reached(); await on.ending.told; return read; });
+    });
+  };
+  Channel.prototype.call = function (to, method, args) {
+    const answer = call.call(this, to, method, args);
+    if (to === "loop" && method === "command") answer.then(() => void (on.had += 1), () => {});
+    if (to === "loop" && method === "stop") on.ending?.tell();
+    return answer;
   };
   const start = async () => void (close = await startInProcessRunner(server.data, { faux: undefined, childRuns: { log: () => {} }, runnerTiming: { drainMs: 3_000 }, ...runner }));
   return Object.assign(on, {
     subject: { ...subject, env: (model, t) => subject.env(model, t, more), served: async (one) => { server = one; await start(); t.after(() => close()); await subject.served?.(one); } },
     closes: () => close(),
-    next: start,
+    /** The next turn's end waits at its first read of the store until `closes`: once it waits there. */
+    endsAsItCloses: () => new Promise((reached) => {
+      let tell;
+      const told = new Promise((resolve) => (tell = resolve));
+      on.ending = { reached, told, tell };
+    }),
+    next: async () => { on.ending = undefined; await start(); },
+    /** The next waiting message of `talk` stays on its way to its session, `there` once it is, until `goes`. */
+    holdsSend: async (talk) => {
+      const sent = () => heldIn(talk, "agentrun.message.sending");
+      const before = await sent();
+      let reached, goes;
+      const there = new Promise((resolve) => (reached = resolve));
+      const told = new Promise((resolve) => (goes = resolve));
+      on.sending = async (answer) => {
+        const value = await answer;
+        if (on.sending && (await sent()) > before) { on.sending = undefined; reached(); await told; }
+        return value;
+      };
+      return { there, goes };
+    },
   });
 };
 
@@ -323,13 +415,103 @@ export const settledOnce = async (talk) => {
 // Claude Code's request waits until the log's write of the message it holds is over.
 export const claude = SUBJECTS["Claude Code"];
 
+/** For `lostAt`: as pi's own record says that a turn is over. */
+export const TURN_OVER = Symbol("a turn is over in pi's record");
 /** The run lost to its runner as an entry like `words` is written to its journal; with none, as pi's own record says that a
- *  task of its turn is to end. The claim it had. */
-export const lostAt = async (talk, words) => {
+ *  task of its turn is to end. The claim it had. `next`: lost by the claim after the one it has now. */
+export const lostAt = async (talk, words, { next = false } = {}) => {
+  // At rest it reads parked a moment before its runner lets go of it, which is a step of its epoch too.
+  if (next) await until(async () => !(await talk.server.store.runs.get(talk.id)).runner, "the run with no runner");
   const { epoch } = await talk.server.store.runs.get(talk.id);
   const db = await storeOf(talk.server.data);
-  await onWrite(db, "lose_claim", words === undefined ? "UPDATE ON pi_tasks" : "INSERT ON pi_entries", `NEW.run_id = '${talk.id}' AND ${words === undefined ? "NEW.abort_requested = 1" : `NEW.record LIKE '${words}'`}`,
-    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
+  const [event, when] = words === undefined ? ["UPDATE ON pi_tasks", "NEW.abort_requested = 1"]
+    : words === TURN_OVER ? ["UPDATE ON pi_submissions", "NEW.status IN ('done', 'unanswered')"]
+    : ["INSERT ON pi_entries", `NEW.record LIKE '${words}'`];
+  await onWrite(db, "lose_claim", event, `NEW.run_id = '${talk.id}' AND ${when}`,
+    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch + (next ? 1 : 0)}`);
   await db.close();
-  return epoch;
+  return epoch + (next ? 1 : 0);
 };
+
+/** The first turn is over. The loop waits at its first waitForIdle until the test lets it go. */
+export async function queuedPiTurn(t, { idle = false, failed = false } = {}) {
+  await serverStoreOnTarget();
+  const dir = await scratch(t);
+  const [faux, log, first, second] = ["model.mjs", "asked", "first", "second"].map((file) => join(dir, file));
+  const letGo = Promise.withResolvers();
+  const release = () => writeFile(second, "");
+  t.after(async () => {
+    letGo.resolve();
+    await writeFile(first, "");
+    await release();
+  });
+  await writeFile(faux, `import { appendFileSync } from "node:fs";
+import held from "${new URL("./fixtures/faux-held-turn.mjs", import.meta.url)}";
+export { cost, usage } from "${new URL("./fixtures/faux-subagent.mjs", import.meta.url)}";
+const wordsIn = ${wordsIn};
+export default async function reply(context, faux) {
+  const words = wordsIn(context).at(-1);
+  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ words, messages: context.messages }) + "\\n");
+  const file = words === "say 1" ? ${JSON.stringify(first)} : words === "say 2" ? ${JSON.stringify(second)} : undefined;
+  if (file) {
+    const cut = new Promise((resolve) => faux.signal.addEventListener("abort", resolve, { once: true }));
+    await Promise.race([held({ messages: [{ role: "user", content: "Hold until " + file + "." }] }, faux), cut]);
+    if (faux.signal.aborted) return faux.message("", { stopReason: "aborted" });
+  }
+  if (${failed} && words === "say 1") return faux.message("", { stopReason: "error", errorMessage: "400 Invalid request" });
+  return faux.message("On " + words + ": done.");
+}
+`);
+  const asked = () => jsonLines(log).map(({ words }) => words);
+  const { open } = Harness;
+  let waits = 0;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open.apply(Harness, args);
+    const { waitForIdle } = harness;
+    t.mock.method(harness, "waitForIdle", async (...given) => {
+      if (++waits === 1) await letGo.promise;
+      return waitForIdle.apply(harness, given);
+    });
+    return harness;
+  }, { times: 1 });
+  const options = { faux, runnerTiming: { drainMs: 0, commandPollMs: 30, pollMs: 30 } };
+  const server = await serve(t, options);
+  assert.equal((await server.api("POST", "/agents", agent("one", { harness: "pi" }))).status, 201);
+  const start = async (content) => {
+    const run = await server.api("POST", "/agents/one/runs", { input: { content }, max_cost_usd: 5 });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    return run.body.run_id;
+  };
+  const id = await start("say 1");
+  const api = (path, body = {}) => server.api("POST", `/runs/${id}${path}`, body);
+  const row = (run = id) => server.store.runs.get(run);
+  const done = (run = id) => until(async () => (await row(run)).state === "ended", "the run ended");
+  const journal = (run = id) => journalRecords(server.store.readJournal(run), BACKGROUND_CONTEXT);
+  await until(() => asked().length === 1, "the first request");
+  let queued;
+  if (failed) {
+    // A steer for this turn alone cannot reopen a stopped run.
+    await runnerForSteers(server);
+    const sent = await api("/messages", { content: "say 2", expect_mode: "steer" });
+    assert.equal(sent.status, 202);
+    queued = sent.body.message_id;
+    await until(async () => (await journal()).submissions[1]?.status === "queued", "the message queued with Pi");
+  }
+  await writeFile(first, "");
+  await until(() => waits === 1, "the first turn ended");
+  if (!idle && !failed) {
+    assert.equal((await api("/messages", { content: "say 2" })).status, 202);
+    await until(() => asked().length === 2, "the second request");
+    letGo.resolve();
+  }
+  return {
+    id, server, start, api, row, done, journal, asked, release, queued,
+    last: () => jsonLines(log).at(-1).messages,
+    letGo: letGo.resolve,
+    waits: () => waits,
+    next: async () => {
+      const close = await startInProcessRunner(server.data, options);
+      t.after(close);
+    },
+  };
+}

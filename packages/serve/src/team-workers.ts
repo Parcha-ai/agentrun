@@ -1,3 +1,4 @@
+import { commandState } from "./workspace/command-watch.js";
 // The workers of a lead and how each stands, and the wake that brings the lead their news. The tool, the wake tool's
 // reading of a sleeping run and the engine all ask here.
 import { createHash } from "node:crypto";
@@ -5,7 +6,7 @@ import { originOf } from "./timeline/index.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId, EntryRecord } from "@earendil-works/pi-durable";
 import { momentOverStore } from "./store-view.js";
-import { AUTO_PAUSED, firingKey, OFF_BY_PERSON, offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-wakes.js";
+import { AUTO_PAUSED, firingKey, LEAD_SETTLE_MS, OFF_BY_PERSON, offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-wakes.js";
 import { sleeps } from "./runner/wake-rows.js";
 import { KINDS, type TurnRecordData, type EndData } from "./runner/journal-kinds.js";
 import { piShaped, SERVED_JOURNAL } from "./store-reads/journal.js";
@@ -15,16 +16,17 @@ import { readLaunchBody } from "./run-launch.js";
 import { pausedRun } from "./host-pause.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { WaitsFor } from "./run-view.js";
-import { endedReason, type FiringRow, type RunRow, type Store, StoreLaunchMissing, type TriggerRow } from "./store/index.js";
+import { endedReason, type FiringRow, type RunRow, type Store, StoreConstraint, StoreLaunchMissing, type TriggerRow } from "./store/index.js";
 import { workerOf } from "./team-proof.js";
 import { teamRows } from "./team-stop.js";
-import { LEAD, TEAM_STOPPED, TEAM_TOOL, teamOf, WORKER_LABEL } from "./team.js";
+import { LEAD, PERSON_STOPPED, TEAM_STOPPED, TEAM_TOOL, teamOf, WORKER_LABEL } from "./team.js";
+import { personStopOf } from "./team-person-stop.js";
 import { isObject } from "./validate.js";
-import { ANY_RUN, RUN, runSource, STARTED_BY } from "./wake-run.js";
+import { ANY_RUN, newsAttrs, NOT_DELIVERED, RUN, runNewsLine, runSource, STARTED_BY } from "./wake-run.js";
 
 const iso = (ms: number) => new Date(ms).toISOString();
 /** What is read to tell a lead's workers and how each stands. */
-export type Workers = Pick<Store, "runs" | "triggers" | "runOfOrigin" | "commands">;
+export type Workers = Partial<Pick<Store, "settings">> & Pick<Store, "runs" | "triggers" | "runOfOrigin" | "commands" | "readJournal">;
 
 /** Run `runId`'s money as it stands now, its raises counted; a purged run's launch is gone, and names no cap. */
 export async function moneyNow(store: Pick<Store, "runs" | "commands">, runId: string): Promise<RunMoney> {
@@ -82,10 +84,13 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
     if (firing?.state.kind === "awaiting_host_start" && firing.state.startBy < now) return { state: `${NO_START}its host took it and started no run in time`, open: false };
     return { state: "starting", open: true };
   }
+  // Its person stopped it and has not written since: it waits for them, and takes nothing from its team.
+  if (await stoppedByPerson(store, row, run.id)) return { state: "waits", open: !isFinalRunState(run.state) };
   if (isFinalRunState(run.state)) {
     // Its host paused it at its question: it asks, as while its turn is open.
     if (run.state === "stopped" && pausedRun(run, await store.commands(run.id, 0)) === "question") return { state: "asks", open: true };
     // Asleep on a wake of its own, one whose time came and is not told yet too, or on the server's: not ended.
+    if (store.settings && await commandState(store.settings, run.id)) return { state: "working", open: true };
     if (await sleeps(store, run, now)) {
       const next = (await store.triggers.list(run.agentId)).filter((one) => one.enabled && wakeOf(one.target) && (one.target as { run_id?: unknown }).run_id === run.id && one.nextAt !== null).map((one) => one.nextAt!);
       return { state: next.length ? `sleeps until ${iso(Math.min(...next))}` : "sleeps", open: true };
@@ -114,6 +119,14 @@ export const waitOf = async (store: Workers, id: string): Promise<WaitsFor | und
 /** Whether run `id` waits for its person now. One that can't be read now is not said to. */
 const waitsForPerson = async (store: Workers, id: string): Promise<boolean> => (await waitOf(store, id).catch(() => undefined)) !== undefined;
 
+/** Whether the person of worker run `runId` (start row `row`) stopped it, has not written since and still can. A worker its
+ *  lead ended is its lead's to say. */
+async function stoppedByPerson(store: Workers, row: TriggerRow | undefined, runId: string): Promise<boolean> {
+  if (offReason(row?.disabled) === TEAM_STOPPED) return false;
+  const stands = (await personStopOf(store, runId))?.stands;
+  return stands !== undefined && !stands.cancelled;
+}
+
 /** A worker that waits for its person: its name, its run, and what for (RunMoment.waitsFor). */
 export type Waiting = { readonly name: string; readonly run: string } & WaitsFor;
 
@@ -135,6 +148,8 @@ export async function onlyWaiting(store: Workers, lead: string, now: number, but
     const { open, state } = await standing(store, worker, now);
     const { run } = worker;
     const wait = run && (!isFinalRunState(run.state) || run.state === "stopped") ? await waitOf(store, run.id) : undefined;
+    // One its person stopped is not at work: its lead has heard that of it (tellPersonStopped, or its end).
+    if (!wait && run && !isFinalRunState(run.state) && (await stoppedByPerson(store, worker.row, run.id))) continue;
     // One whose turn is over is open only as it sleeps, as a message is on its way to it, or as its host paused it at its
     // question: that one waits.
     if (open && (!wait || (isFinalRunState(run!.state) && state !== "asks"))) return [];
@@ -336,4 +351,59 @@ export async function teamWakeGoesOn(store: Workers, lead: string, now: () => nu
   if (!(await turnedOn(store, row)) || (await anyOpen(store, lead, now()))) return;
   const off = await store.triggers.update(row.id, { enabled: false }, undefined, { ifDisabled: null });
   if (off && (await anyOpen(store, lead, now()))) await turnedOn(store, off);
+}
+
+/** `line` for the lead whose team's wake is `wake`, told once under `event` however often and by whomever this is asked:
+ *  as the engine's receive writes it (triggers.ts). */
+async function leadNews(store: Pick<Store, "triggers">, wake: TriggerRow, event: string, line: string, attrs: Record<string, string>, now: number): Promise<void> {
+  const key = firingKey("run", wake.id, event);
+  const made = await store.triggers.record(wake.id, [{ key, by: "run", nominalAt: Math.floor(now / 1000) * 1000, status: "due", payload: line, attrs }]);
+  if (made?.created[0]) await store.triggers.settle(wake.id, key, { retryAt: now + LEAD_SETTLE_MS });
+}
+
+/** How the name of the row that tells a worker its message did not arrive begins: one of these that does not arrive is told
+ *  to nobody, or two stopped workers would answer each other for ever. */
+const NOTICE = "undelivered";
+
+/** The team's message of firing `key` of row `trigger` did not reach a worker its person stopped: its sender hears why,
+ *  once. The lead by its news; a worker by a message, while it is open, and the lead that one of its team's did not arrive. */
+export async function tellNotDelivered(store: Workers, trigger: Pick<TriggerRow, "name" | "target">, key: string, now: number): Promise<void> {
+  const team = teamOf(trigger.target);
+  if (!team || trigger.name.startsWith(NOTICE)) return;
+  const line = `A message to ${team.name} was not delivered. ${PERSON_STOPPED}`;
+  const fromWorker = team.from !== undefined && team.from !== LEAD;
+  const sender = fromWorker ? (await workersOf(store, team.lead)).get(team.from!) : undefined;
+  if (sender?.run && (await standing(store, sender, now)).open) {
+    const id = `trg_${createHash("sha256").update(`team notice\n${team.lead}\n${key}`).digest("hex").slice(0, 24)}`;
+    const at = Math.ceil(now / 1000) * 1000;
+    const target = { kind: "message_run", run_id: sender.run.id, input: { content: line }, team: { lead: team.lead, name: sender.name, from: team.name } };
+    await store.triggers.create({ id, agentId: sender.run.agentId, name: `${NOTICE} ${id.slice(4, 16)}`, enabled: true, source: { kind: "schedule", at: iso(at) }, target: target as never, nextAt: at, catchupWindowS: 3600 })
+      .catch(async (error: unknown) => { if (!(error instanceof StoreConstraint && (await store.triggers.get(id)))) throw error; });
+  }
+  const wake = await teamWake(store, team.lead);
+  if (wake) await leadNews(store, wake, `not delivered ${key}`, fromWorker ? NOT_DELIVERED : line, { worker: team.name, ...newsAttrs({ team: "not_delivered" }) }, now);
+}
+
+/** What the news of worker run `runId`'s wait after the Esc `mark` is told under, at the Esc and at its end alike. */
+export const escapeEvent = (runId: string, mark: string): string => `${runId} ${mark}`;
+
+/** After a person's stop of worker run `runId`: the sender of each team message refused for it hears why. After an Esc,
+ *  which ends no run, the lead hears that it waits, in the words of a stopped worker's end. Each once, however often this is
+ *  asked, by the server or the runner. */
+export async function tellPersonStopped(store: Workers, runId: string, now: number): Promise<void> {
+  const run = await store.runs.get(runId);
+  const me = run && (await workerOf(store, run.id, run.labels));
+  const stopped = me && (await personStopOf(store, runId));
+  if (!me || !stopped) return;
+  for (const row of await store.commands(runId, 0)) {
+    const body = row.body as { mid_turn?: unknown; message_id?: unknown; origin?: { trigger_id?: unknown } } | null;
+    // Refused for it: by the runner or the loop in these words, or by the end of the stopped turn.
+    const refused = row.refused === PERSON_STOPPED || (row.refused === endedReason("stopped") && (stopped.stands !== undefined || row.createdAt <= stopped.at));
+    if (body?.mid_turn !== true || !refused || typeof body.origin?.trigger_id !== "string" || typeof body.message_id !== "string") continue;
+    const trigger = await store.triggers.get(body.origin.trigger_id);
+    if (trigger) await tellNotDelivered(store, trigger, body.message_id, now);
+  }
+  const { stands } = stopped;
+  const wake = stands?.escaped && !isFinalRunState(run.state) ? await teamWake(store, me.lead) : undefined;
+  if (wake) await leadNews(store, wake, escapeEvent(runId, stands!.mark), runNewsLine(runId, run.state, "stopped"), { worker: me.name, ...newsAttrs({ run_id: runId, waits: "stopped" }) }, now);
 }

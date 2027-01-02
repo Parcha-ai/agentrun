@@ -1,7 +1,7 @@
 // The janitor: ends computers whose deadline has passed, for a provider whose vendor does not end them itself; and, on a
 // takeover, the run's computers of an older claim.
 import { epochOf, epochProblem, ownerOf, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, runProblem } from "./labels.js";
-import type { CallContext, ComputerCapabilities, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef } from "./provider.js";
+import type { ReleaseContext, CallContext, ComputerCapabilities, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef } from "./provider.js";
 import { type ComputerError, fail, failAs, ok, type Result, type Undeleted } from "./result.js";
 
 export interface SweepOptions {
@@ -139,7 +139,7 @@ export async function sweep(provider: ComputerProvider, { labels = {}, now, owne
 	return ok({ deleted, kept, ...(leftovers === undefined ? {} : { leftovers }) });
 }
 
-export interface ReleaseOlderOptions extends CallContext {
+export interface ReleaseOlderOptions extends Pick<ReleaseContext, "signal" | "withoutSave" | "onUnsaved" | "onSaved"> {
 	serverId?: string | undefined;
 	/** More labels every computer it releases carries, beside the run's (serve: its server's and its run's start,
 	 *  RUN_SERVER_LABEL and RUN_START_LABEL). */
@@ -205,7 +205,7 @@ export function runServerMatches(labels: Record<string, string> | undefined, ser
  * An agent's computer (an owner label, readable or not, or an info marked owned, of a provider that declares
  * persistence) of a lower epoch is detached, never deleted: its state is the agent's, and the new claim attaches it.
  */
-export async function releaseOlder(provider: ComputerProvider, run: string, epoch: number, { signal, serverId, labels: also = {}, leaveParking, leaveStarting }: ReleaseOlderOptions = {}): Promise<Result<ReleasedOlder>> {
+export async function releaseOlder(provider: ComputerProvider, run: string, epoch: number, { signal, serverId, labels: also = {}, leaveParking, leaveStarting, ...release }: ReleaseOlderOptions = {}): Promise<Result<ReleasedOlder>> {
 	const problem = runProblem(run) ?? epochProblem(epoch);
 	if (problem !== undefined) return fail("invalid", problem);
 	const what = `the release of run ${JSON.stringify(run)}'s computers below epoch ${epoch}`;
@@ -260,10 +260,10 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 			const left = older.slice(at).map((one) => one.ref.name);
 			return fail("aborted", `${what} was aborted: ${done()}; it did not start ${left.join(", ")}`);
 		}
-		const result = await provider.release(ref, owned ? "detach" : "delete");
+		const result = await provider.release(ref, owned ? "detach" : "delete", release);
 		if (result.ok) (owned ? detached : released).push(ref);
 		else if (leaveParking && !owned && result.error.parking) parking.push(ref);
-		else if (leaveStarting && starting) leftStarting.push(ref);
+		else if (leaveStarting && starting && !result.error.left) leftStarting.push(ref);
 		else {
 			firstError ??= result.error;
 			if (!owned) undeleted.push({ ref, code: result.error.code, ...(result.error.left ? { left: true as const } : {}) });

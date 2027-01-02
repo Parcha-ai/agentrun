@@ -9,25 +9,32 @@ import { once } from "node:events";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Harness } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket } from "ws";
 import { JournalSessionStore } from "../../run-adapters-claude-agent/dist/store.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
-import { findCodex } from "../../run-adapters-codex/dist/binary.js";
-import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { onPostgres } from "./store-target.mjs";
+// Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
+import {} from "./store-target.mjs";
 import { scratch } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { wakeTarget } from "../dist/run-wakes.js";
 import { attachMessage, startRunFront, STOP_NOT_KEPT, STOP_NOT_SURE } from "../dist/runner/codex-run-front.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { AS_CODEX, claude, heldIn, inJson, KEY, lost, lostAt, modelFor, onRunners, onWrite, pause, settledOnce, stopped, storeOf, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
+import { AS_CODEX, claude, heldIn, HELPED, inJson, lost, lostAt, modelFor, onRunners, onWrite, pause, recordOf, settledOnce, stopped, storeOf, SUBJECTS, talking, takenOver, TURN_OVER, until, wordsIn } from "./stop-after-message-support.mjs";
 
 const NOTE = "stopped before any work on it began";
+/** The booking of an answer. */
+const ANSWERED = '%"rule":"answered"%';
 const once1 = (text, words) => text.split(words).length - 1;
+/** A request's conversation alone: its tools' own texts say "stopped" too. */
+const conversation = (request) => {
+  const { messages, input } = JSON.parse(request);
+  return JSON.stringify(messages ?? input);
+};
+/** What stands behind a stopped message: the host's note, or Claude Code's own line once its model was asked with it. */
+const TOLD = { Codex: /\(The messages? above (was|were) stopped before any work on (it|them) began\.\)/, "Claude Code": /\(The messages? above (was|were) stopped before any work on (it|them) began\.\)|No response requested\./ };
 
 for (const [name, subject] of Object.entries(SUBJECTS)) {
   for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) test(`${name}, ${where}: a stop right after a message stops it before the model is asked, and the next message says so, once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
@@ -441,23 +448,6 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
   });
 }
 
-/** The sessions with sub-agents of their own, on their real programs: how the model starts one, given `task`. Codex's
- *  terminal stops its main thread alone while they work, as Codex's own does (docs/codex-attach.md): there the stop is the
- *  run's own, `byRun`, which ends them all. */
-const pinned = verifyCodexBinary(findCodex());
-/** A shared server runs Codex's own code mode in a jail alone, and this suite's on Postgres has none: there, a model without it. */
-const HELPED_MODEL = onPostgres ? "gpt-6-classic-test" : "gpt-6.1-sol";
-const HELPED = {
-  "Claude Code": {
-    ...SUBJECTS["Claude Code"], id: "claude-agent",
-    spawn: (task) => ({ name: "Agent", input: { description: "helper", prompt: task, subagent_type: "general-purpose" } }),
-  },
-  Codex: {
-    ...SUBJECTS.Codex, id: "codex", byRun: true, skip: pinned instanceof Error && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== "1" && pinned.message,
-    env: ({ url }) => ({ AGENT_MODEL_BASE_URL: url, AGENT_MODEL: HELPED_MODEL, AGENT_MODEL_API_KEY: KEY, AGENT_MODEL_PRICE: "1,2,0.5" }),
-    spawn: (task) => ({ namespace: "collaboration", name: "spawn_agent", input: { task_name: "helper", message: task, fork_turns: "none" } }),
-  },
-};
 for (const [name, subject] of Object.entries(HELPED)) for (const act of ["a message", "a stop", "a message, then a stop"]) {
   test(`${name}: ${act} while the main conversation rests and its sub-agent works is that turn's`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const TASK = "look after the garden";
@@ -537,32 +527,6 @@ for (const [name, subject] of Object.entries(HELPED)) {
   });
 }
 
-/** The run lost to its runner as its turn works, the next one held with its session open and nothing driving it: `go`. */
-async function takenOver(t, { server: { store, data }, id }) {
-  const { epoch } = await store.runs.get(id);
-  const [held, go] = [Promise.withResolvers(), Promise.withResolvers()];
-  t.after(() => go.resolve());
-  const { open } = Harness;
-  t.mock.method(Harness, "open", async (...args) => {
-    const harness = await open.apply(Harness, args);
-    const { root } = harness;
-    harness.root = async (...asked) => {
-      // The front this answers with is the present claim's alone (agentAttaches.of).
-      if ((await store.runs.get(id)).epoch > epoch + 1 && (await store.agentAttaches.of(id)).length > 0) {
-        held.resolve();
-        await go.promise;
-      }
-      return root.apply(harness, asked);
-    };
-    return harness;
-  });
-  const db = await storeOf(data);
-  await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}' AND epoch = ${epoch}`);
-  await db.close();
-  await Promise.race([held.promise, pause(90_000).then(() => assert.fail("the next runner never opened the session"))]);
-  return () => go.resolve();
-}
-
 for (const [name, subject] of Object.entries(SUBJECTS)) {
   for (const says of name === "pi" ? [undefined] : [undefined, "say 7"]) test(`${name}: a turn that works as its run is lost goes on with the next runner when nobody stops it${says ? ", with a message sent meanwhile" : ""}`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const talk = await talking(t, subject);
@@ -574,54 +538,11 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
     await until(async () => (await talk.posted()) > posted, "the model asked again", 60_000);
     if (says) await talk.answered(says).then(() => once2(talk, says)); // pi asks its step again first, left open here
   });
-
-  test(`${name}: a stop from the run's page while the next runner takes its turn up ends that turn, and the message after it is answered`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const talk = await talking(t, subject);
-    await talk.begins("drop 2");
-    const posted = await talk.posted();
-    const go = await takenOver(t, talk);
-    const stopped = talk.api("POST", "/stop", {});
-    await pause(1_000);
-    go();
-    assert.equal((await stopped).status, 200);
-    await talk.rested("drop 2");
-    assert.equal((await talk.api("GET", "")).body.pending?.kind, "stopped");
-    assert.equal(await talk.posted(), posted, "the model is not asked for it again");
-    assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
-    await talk.over("say 3");
-    assert.deepEqual([(await talk.asked()).at(-1), await talk.posted()], ["say 3", posted + 1], "the message has its turn, and the stopped one no other");
-  });
-
-  // The same from its terminal.
-  if (name === "pi") for (const waits of [undefined, "behind it", "sent right after the stop"]) test(`${name}: a stop pressed while the next runner takes the run's turn up ends that turn, and the message ${waits ?? "after its end"} is answered`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const talk = await talking(t, subject);
-    await talk.begins("drop 2");
-    const next = async () => assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
-    if (waits === "behind it") await next();
-    const posted = await talk.posted();
-    const go = await takenOver(t, talk);
-    const terminal = await talk.rejoined();
-    const stopped = terminal.stop();
-    // The next runner goes on only once the stop is with its front.
-    await pause(1_000);
-    if (waits === "sent right after the stop") await next();
-    go();
-    assert.equal(await stopped, subject.stopped);
-    if (!waits) {
-      await until(() => terminal.ends() > 0, "its terminal hears that the turn ended", 60_000);
-      await talk.rested("drop 2");
-      assert.equal(await talk.posted(), posted, "the model is not asked for it again");
-      assert.equal(await terminal.say("say 3"), undefined);
-    }
-    await talk.over("say 3");
-    assert.deepEqual([(await talk.asked()).at(-1), await talk.posted()], ["say 3", posted + 1], "the message has its turn, and the stopped one no other");
-    const rows = await talk.texts("user_message");
-    assert.deepEqual(["drop 2", "say 3"].map((words) => rows.filter((text) => text.includes(words)).length), [1, 1], "each on the timeline once");
-  });
 }
 
-for (const [name, subject] of Object.entries(SUBJECTS)) for (const [when, ms, claimed, next] of [["right behind it", 0], ...(name === "pi" ? [["300 ms after a runner has the run", 300, true], ["a second after a runner has the run", 1_000, true]] : [["300 ms behind it", 300], ["a second behind it", 1_000]]), ["once a runner has the run", 0, true], ["a moment after a runner has the run", 30, true], ["once a runner has the run, the next message right behind it,", 0, true, "message"], ["once a runner has the run, a trigger's event next,", 0, true, "event"],
-  ["once a runner has the run, a wake of the run's own right behind it,", 0, true, "wake"], ["once a runner has the run, that runner then lost,", 0, true, "lost"], ["once a runner has the run, the runner after it lost,", 0, true, "lost after"]]) {
+for (const [name, subject] of Object.entries(SUBJECTS)) for (const [when, ms, claimed, next, at] of [["right behind it", 0], ...(name === "pi" ? [["300 ms after a runner has the run", 300, true], ["a second after a runner has the run", 1_000, true]] : [["300 ms behind it", 300], ["a second behind it", 1_000]]), ["once a runner has the run", 0, true], ["a moment after a runner has the run", 30, true], ["once a runner has the run, the next message right behind it,", 0, true, "message"], ["once a runner has the run, a trigger's event next,", 0, true, "event"],
+  ["once a runner has the run, a wake of the run's own right behind it,", 0, true, "wake"], ["once a runner has the run, that runner then lost,", 0, true, "lost"], ["once a runner has the run, the runner after it lost,", 0, true, "lost after", "%Run isolation%"],
+  ...(name === "pi" ? [["once a runner has the run, a second runner after it,", 0, true, "lost after", TURN_OVER], ["once a runner has the run, a third runner after it,", 0, true, "lost after", ANSWERED]] : [])]) {
   test(`${name}: a message wakes a run paused with nothing to do, and a stop ${when} stops that message: the model is not asked with it, and the next message is answered once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const env = async (model, t) => {
       const given = await subject.env(model, t);
@@ -661,19 +582,20 @@ for (const [name, subject] of Object.entries(SUBJECTS)) for (const [when, ms, cl
       assert.deepEqual((await store.commands(talk.id, 0)).filter(({ body, takenAt, refused }) => body?.text === "look again" && (takenAt === null || refused === null)), []);
       assert.equal((await talk.posted()) - posted - out, 0);
     }
-    const { epoch } = await store.runs.get(talk.id);
+    const lostFrom = at && (await lostAt(talk, at, { next: true }));
     assert.equal((await (behind ?? talk.api("POST", "/messages", { content: "say 3" }))).status, 202);
-    if (next === "lost after") {
-      await until(async () => { const now = await store.runs.get(talk.id); return now.runner !== null && now.epoch > epoch; }, "the next runner has the run", 60_000);
-      await lost(talk);
-    }
     await talk.over("say 3");
-    // One that left as the stop was on its way to the runner is that turn's too.
+    // Lost as the message's own turn ended, the run has its answer before another runner has the run.
+    if (at) await until(async () => (await store.runs.get(talk.id)).epoch > lostFrom + 1, `another runner has the run once claim ${lostFrom} is lost`);
+    // One that left as the stop was on its way to the runner is that turn's too. The next message's answer lost with its
+    // runner is asked for again.
+    const asked = (await talk.asked()).filter((one) => one !== "say 1");
     const more = (await talk.posted()) - posted - out;
-    assert.ok(when === "right behind it" ? more === 1 : more + out <= 2, `${more} requests after the stop`);
-    assert.equal((await talk.asked()).at(-1), "say 3");
-    assert.ok((await talk.asked()).filter((one) => one === "drop 2").length <= 1, "the stopped message is not asked again");
-    await once2(talk, "say 3");
+    const told = `asked ${JSON.stringify(asked)}, ${out} of them as the stop was answered; the run's record: ${await recordOf(talk)}`;
+    assert.ok(asked.filter((one) => one === "drop 2").length <= 1, `the stopped message is not asked again: ${told}`);
+    assert.ok(when === "right behind it" ? more === 1 : more + out <= (at === ANSWERED ? 3 : 2), `${more} requests after the stop: ${told}`);
+    assert.equal(asked.at(-1), "say 3", told);
+    await once2(talk, "say 3", at === ANSWERED ? 2 : 1);
     // Stopped before a runner had it, it is refused with words that say so; after, it stands on the timeline once. A CLI
     // that was being handed the message, or a runner lost as it sent it, leaves words that say that.
     const words = name !== "pi" || next?.startsWith("lost") ? /stopped (?:before|as) this message/ : /stopped before this message/;
@@ -681,7 +603,7 @@ for (const [name, subject] of Object.entries(SUBJECTS)) for (const [when, ms, cl
     const shown = (await talk.texts("user_message")).filter((text) => text.includes("drop 2")).length;
     assert.equal(refused + shown, 1, "the stopped message is told of once");
     // One that pi's conversation holds is said to be stopped right behind it, once, whichever runner ended its turn.
-    if (name === "pi" && shown) assert.equal((await talk.last()).split(NOTE).length - 1, 1, "the model is told that a person stopped it");
+    if (name === "pi" && shown) assert.equal((await talk.last()).split(NOTE).length - 1, 1, `the model is told that a person stopped it: ${told}`);
   });
 }
 
@@ -900,7 +822,8 @@ for (const behind of [false, true]) test(`Codex: a person's stop, and its runner
   // The message's own turn may be at work as the runner closes: the next runner then goes on with it, and asks for it again.
   const again = behind && asked.length > 3 ? 1 : 0;
   assert.deepEqual([asked, await talk.posted()], [["say 1", "drop 2", ...Array(1 + again).fill("say 3")], posted + 1 + again], "each request more is the message's");
-  assert.equal((await talk.texts("final_answer")).filter((text) => text === "On say 3: done.").length, 1, "answered once");
+  const [answers, messages] = [await talk.texts("final_answer"), await talk.texts("user_message")];
+  assert.deepEqual([answers.filter((text) => text === "On say 3: done.").length, messages.filter((text) => text.includes("say 3")).length], [1, 1], "answered once, and on the record once");
   await settledOnce(talk);
 });
 
@@ -929,6 +852,81 @@ const notAskedWith = async (t, from, waiting) => {
   assert.equal((await talk.asked()).at(-1), "drop 2", "the model was not asked with them yet");
   return { on, talk };
 };
+
+/** What each line of a person's stop on the run's record gives back. */
+const givesBack = async (talk) => {
+  const db = await storeOf(talk.server.data);
+  const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ? AND CAST(record AS TEXT) LIKE '%the turn was stopped%' ORDER BY id", talk.id);
+  await db.close();
+  return rows.map(({ record }) => (typeof record === "string" ? JSON.parse(record) : record).data.givenBack?.length ?? 0);
+};
+
+for (const name of ["Codex", "Claude Code"]) for (const twice of [false, true]) test(`${name}: a message waits behind a turn that a person stops, and ${twice ? "two more runners take the run up, a second message behind it: each" : "another runner takes the run up: the message"} is answered once`, { timeout: 300_000, skip: SUBJECTS[name].skip }, async (t) => {
+  // Codex asks its model again at once with a message that comes: here once the next runner is there.
+  const asks = join(await scratch(t), "asks");
+  const on = onRunners(t, SUBJECTS[name], name === "Codex" ? { ...AS_CODEX, FAKE_CODEX_ASKS: asks } : {});
+  const talk = await talking(t, on.subject, { runner: false });
+  on.quiet = true;
+  await talk.begins("drop 2");
+  const { had } = on;
+  assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+  await until(async () => on.had > had && (name !== "Codex" || (await onThread(talk)).has("say 3")), "the session has the message");
+  assert.equal((await talk.asked()).at(-1), "drop 2", "the model was not asked with it yet");
+  const posted = await talk.posted();
+  const ends = on.endsAsItCloses();
+  void talk.stop().catch(() => {});
+  await ends;
+  assert.deepEqual(await givesBack(talk), [1], "the stop is on the record");
+  await on.closes();
+  assert.deepEqual(await givesBack(talk), [1], "it gives the message back still");
+  on.quiet = false;
+  const waiting = twice ? ["say 3", "say 4"] : ["say 3"];
+  if (twice) {
+    assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
+    await lostAt(talk, "%the turn was stopped%", { next: true });
+  }
+  await writeFile(asks, "");
+  await on.next();
+  await talk.over(waiting.at(-1));
+  assert.deepEqual([await talk.asked(), await talk.posted()], [["say 1", "drop 2", ...waiting], posted + waiting.length], "one request more for each message, in order");
+  const [answers, messages] = [await talk.texts("final_answer"), await talk.texts("user_message")];
+  for (const words of waiting) assert.deepEqual([answers.filter((text) => text === `On ${words}: done.`).length, messages.filter((text) => text.includes(words)).length], [1, 1], `${words} is answered once, and on the record once`);
+  await settledOnce(talk);
+});
+
+for (const [name, also] of [["Codex"], ["Claude Code"], ["Claude Code", "lost"], ["Codex", "stop"], ["Claude Code", "stop"]]) {
+  test(`${name}: two messages after a turn that a person stopped, the run taken up by another runner${also === "lost" ? ", which is lost too" : ""}: ${also === "stop" ? "a stop before the first has begun says that it was not done, and the second is answered once" : "each is answered once, in the order they were sent"}`, { timeout: 300_000, skip: SUBJECTS[name].skip }, async (t) => {
+    const on = onRunners(t, SUBJECTS[name], name === "Codex" ? AS_CODEX : {});
+    const talk = await talking(t, on.subject, { runner: false });
+    await talk.begins("drop 2");
+    const epoch = await lostAt(talk, "%agentrun.turn.end%");
+    void talk.stop().catch(() => {});
+    await until(async () => (await talk.server.store.runs.get(talk.id)).epoch > epoch, "the runner has lost the run");
+    await on.closes();
+    const first = await on.holdsSend(talk);
+    const sent = await talk.api("POST", "/messages", { content: "say 3" });
+    assert.equal(sent.status, 202);
+    await on.next();
+    await first.there;
+    const { had } = on;
+    assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
+    await until(async () => on.had > had || (await talk.asked()).includes("say 4"), "the run has the second one");
+    if (also === "lost") await lost(talk);
+    if (also === "stop") {
+      await pause(1_500);
+      assert.deepEqual(await talk.asked(), ["say 1", "drop 2"], "the second one waits behind the first");
+      assert.equal((await talk.api("POST", "/stop", {})).status, 200);
+      await until(async () => (await talk.api("GET", "")).body.refused_messages.length > 0, "the stop has reached the run");
+    }
+    first.goes();
+    await talk.over("say 4");
+    const waiting = also === "stop" ? ["say 4"] : ["say 3", "say 4"];
+    assert.deepEqual(await talk.asked(), ["say 1", "drop 2", ...waiting], "the model is asked with each once, in their order");
+    for (const words of waiting) await once2(talk, words);
+    assert.deepEqual((await talk.api("GET", "")).body.refused_messages.map(({ message_id }) => message_id), also === "stop" ? [sent.body.message_id] : [], "no message goes without a word");
+    await settledOnce(talk);
+  });
+}
 
 for (const [from, waiting, when] of [["the page", ["say 3"], "right after"], ["the page", ["say 3", "say 4"], "right after"], ["a terminal", ["say 3"], "right after"], ["a terminal", ["say 3", "say 4"], "right after"], ["the page", ["say 3", "say 4"], "once that turn has ended"]]) {
   test(`Codex: ${waiting.length === 1 ? "a message" : "two messages"} in a turn from ${from}, a stop before the model is asked with them, its runner lost ${when}: each has a turn of its own`, { timeout: 300_000, skip: SUBJECTS["Claude Code"].skip }, async (t) => {
@@ -1073,9 +1071,9 @@ for (const name of ["Claude Code", "Codex"]) {
       await talk.over(`say ${n + 1}`);
       t.diagnostic(`${ms} ms: ${before - posted} requests before the stop, ${(await talk.posted()) - before} after`);
       await once2(talk, `say ${n + 1}`);
-      const after = await talk.last();
+      const after = conversation(await talk.last());
       assert.equal(once1(after, `drop ${n}`), 1, "the stopped words stand once");
-      assert.match(after.slice(after.indexOf(`drop ${n}`)), /stopped/, "and are told as stopped");
+      assert.match(after.slice(after.indexOf(`drop ${n}`)), TOLD[name], "and are told as stopped");
       t.diagnostic(after.slice(after.indexOf(`drop ${n}`)).slice(0, 1_500));
     }
   });
@@ -1106,7 +1104,8 @@ for (const name of ["Claude Code", "Codex"]) {
   });
 
   for (const [slow, ms] of name === "Claude Code" ? [[], ["flush", 1_000], ["append", 1_500], ["append", 12_000]] : [[]]) test(`${name}: a stop once the model was asked with a message ends the turn with it${slow ? `, its log slow to be written (${slow}, ${ms} ms)` : ""}: it is not asked again`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const talk = await talking(t, subject);
+    // Codex's stand-in asks with its whole conversation only as "responses".
+    const talk = await talking(t, name === "Codex" ? { ...subject, env: (model, t) => subject.env(model, t, { FAKE_CODEX_MODEL: "responses" }) } : subject);
     if (slow) {
       const write = JournalSessionStore.prototype[slow];
       t.mock.method(JournalSessionStore.prototype, slow, async function (...args) {
@@ -1127,6 +1126,9 @@ for (const name of ["Claude Code", "Codex"]) {
     assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
     await talk.answered("say 4");
     assert.equal(await talk.posted(), posted + 1);
+    const after = conversation(await talk.last());
+    assert.equal(once1(after, "drop 3"), 1, "the stopped words stand once");
+    assert.match(after.slice(after.indexOf("drop 3")), TOLD[name], "and are told as stopped");
   });
 
   test(`${name}: a stop while the request with a message waits in the run's line, and never leaves, makes the message the next turn, asked once`, { timeout: 300_000, skip: (HELPED[name] ?? subject).skip }, async (t) => {

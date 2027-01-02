@@ -19,6 +19,7 @@ import { branchCode, pullSource, samePull, type WatchedPull, watchedPull } from 
 import { CONNECTION_DAYS_MAX, connectionOf, connectionSource, instant, sameConnection, watchedConnection } from "../wake-connection.js";
 import { GITHUB_FIELDS, GITHUB_SCOPE } from "../github.js";
 import { anyOpen, teamWakeId, type Workers } from "../team-workers.js";
+import { hasWholeDisk, openToOutsiders } from "../workspace/outsiders.js";
 import { RUN } from "../wake-run.js";
 
 /** The last instant a date-time of this server names. */
@@ -52,7 +53,7 @@ const CONNECTION_NOT_CLAIMED: Readonly<Record<string, string>> = {
   no_thread: "that thread is not one you began, or it can't be read. Set a time and look then.",
   try_later: "the connection could not be asked just now. Try once more, or set a time and look then.",
 };
-type Rows = Pick<Store, "triggers" | "runs" | "triggerSettings" | "commands" | "runOfOrigin">;
+type Rows = Pick<Store, "triggers" | "runs" | "triggerSettings" | "commands" | "runOfOrigin" | "readJournal">;
 
 const refuse = (words: string): ToolExecutionResult => forModel(`${WAKE_TOOL}: ${words}`, { isError: true });
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -105,7 +106,7 @@ export const wakeStands = async (store: Parameters<typeof wakesOf>[0], run: Pick
 
 /** Whether `run`, whose turn is over, goes on by itself: a wake of its own stands. Of a failed or broken-off end, one
  *  that opens it (run-wake-view.ts). */
-export async function sleeps(store: Pick<Store, "triggers" | "commands" | "runs" | "runOfOrigin">, run: Pick<RunRow, "id" | "agentId" | "state" | "outcome">, now: number): Promise<boolean> {
+export async function sleeps(store: Pick<Store, "triggers" | "commands" | "runs" | "runOfOrigin" | "readJournal">, run: Pick<RunRow, "id" | "agentId" | "state" | "outcome">, now: number): Promise<boolean> {
   if (run.state === "ended") return await wakeStands(store, { runId: run.id, agentId: run.agentId }, now);
   const status = run.state === "stopped" && run.outcome === "stopped" ? "input_required" : run.state;
   return (await wakesOfRun(store, { run_id: run.id, agent_id: run.agentId, status }))?.wake !== undefined;
@@ -165,6 +166,8 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
     if ("refused" in when) return refuse(when.refused);
     ({ source, next } = when);
   }
+  // Refused as it is set, never when it comes due, by the rule a start is held to (openToOutsiders).
+  if (openToOutsiders({}, [{ id, source, target: wakeTarget(run.runId, { by: "run", reason }) }]) && await hasWholeDisk(store, run.runId)) return refuse("this run has the whole workspace's disk, so nothing from outside may wake it. Set a time instead (in_s, at, every_s or cron), and look then.");
   if (live.length >= WAKES_MAX) return refuse(`you have ${WAKES_MAX} wakes set, the most there can be: remove one first.`);
   // What a person took away stays away until that person writes to the run again.
   const taken = Math.max(-1, ...all.filter((row) => (offReason(row.disabled) === REMOVED_BY_PERSON || offReason(row.disabled) === OFF_BY_PERSON) && (row.source as Source).kind === source.kind).map((row) => Date.parse((row.disabled as { at: string }).at)));

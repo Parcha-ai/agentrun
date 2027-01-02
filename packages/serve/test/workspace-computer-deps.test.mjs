@@ -10,10 +10,11 @@
 // registry is the agreed fixture (workspace-kinds-fixture.mjs).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { after, test } from "node:test";
+import { ownedDirectory } from "./fixtures/owned-directory.mjs";
 import { DAYTONA_DEFAULT_SNAPSHOT, DEFAULT_DOCKER_IMAGE, PROVIDERS, providerFor } from "@parcha/agentrun-computer";
 import { LocalBrowserProvider } from "@parcha/agentrun-computer/local-chrome";
 import { dockerHost } from "./docker-host-fake.mjs";
@@ -172,8 +173,9 @@ test("the composer builds a working claim on a docker box: the real Docker provi
   const root = scratch();
   const sealKey = randomBytes(32);
   const store = await savedKeysStore(sealKey);
+  const cache = ownedDirectory();
   // The production builder (providerFor), told only where the fake daemon file and its cache are; docker is the one on PATH.
-  const load = (id, options) => providerFor(id, { ...options, daemonPath: fake.daemonPath, daemonCache: fake.cache });
+  const load = (id, options) => providerFor(id, { ...options, daemonPath: fake.daemonPath, daemonCache: cache });
   // The server's environment holds the PATH the fake is first on: the provider hands docker that PATH, never this process's.
   const { computerForClaim, computerDeps } = computerDepsFrom({ env: { ...ENV, PATH: process.env.PATH }, store, sealKey, load });
   const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "docker" } }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(root), sealKey });
@@ -874,9 +876,9 @@ test("on compose, the default allow-list's Docker computer is made with every mo
   const VOLUME = "agentrun_agentrun-data";
   const { fakeDocker, valuesOf } = await import("../../computer/test/fake-docker.mjs");
   for (const found of [true, false]) {
-    const work = scratch();
-    const root = dirname(work);
-    chmodSync(work, 0o700);
+    const root = ownedDirectory();
+    const work = join(root, "work");
+    mkdirSync(work, { mode: 0o700 });
     const hostRoot = join(root, "host-root");
     mkdirSync(hostRoot);
     writeFileSync(join(hostRoot, ".dockerenv"), "");

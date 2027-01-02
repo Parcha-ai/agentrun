@@ -458,7 +458,7 @@ test("a turn that broke off, read before the run's own end, is told once, by its
   assert.deepEqual(said(), []);
   frame.view = { ...frame.view, pending: { kind: "stopped", broke_off: true } };
   assert.equal(await waits.tell({ ...heldRow, state: "stopped", runner: null, endedAt: 1_000 }), true);
-  assert.deepEqual(said(), [["stopped:1970-01-01T00:00:01.000Z", { kind: "stopped" }]]);
+  assert.deepEqual(said(), [["stopped:1970-01-01T00:00:01.000Z", { kind: "stopped", broke_off: true }]]);
   frame.view = { ...question, state: "idle", pending: null };
   assert.equal(await waits.tell({ ...heldRow, state: "parked", runner: null, epoch: 9 }), true);
   assert.deepEqual(said(), [["ask-1", undefined]]);
@@ -697,6 +697,52 @@ test("a run that goes on between the read of its row and of its view is told as 
   for (let n = 0; n < 2; n++) assert.equal(await notices.tellEnd("moved"), true);
   assert.deepEqual([...new Set(sent)], [`computer.released moved ${new Date(2_000).toISOString()}`, `run.ended completed ${new Date(2_000).toISOString()}`, `starter completed ${new Date(2_000).toISOString()}`]);
   assert.equal(sent.filter((line) => !line.startsWith("computer.")).length, 2, "once");
+});
+
+test("A stopped run that is cancelled is told as one end.", async () => {
+  const sent = [];
+  const stopped = { agentId: "desk", state: "stopped", outcome: "stopped", importedFrom: null, epoch: 1, runner: null, labels: {}, endedAt: 1_000 };
+  let row = stopped;
+  const view = async (id) => id === "waiting" ? { status: "input_required", state: "idle", pending: { kind: "stopped" } } : { status: "cancelled" };
+  const subscriber = (name) => ({
+    hears: () => true,
+    emit: async (type, run, marker) => void sent.push([name, type, run.status, marker]),
+  });
+  const notices = createRunNotices({
+    store: { runs: { get: async (id) => ({ id, ...row }) }, agents: { get: async () => undefined } },
+    webhooks: subscriber("webhook"), slack: subscriber("slack"), push: { hears: () => false },
+    starter: { tell: async (run, marker, wait) => void sent.push(["starter", wait ?? "end", run.status, marker]) },
+    summary: async (id) => {
+      if (id === "between") row = { ...stopped, outcome: "cancelled", endedAt: 2_000 };
+      return view(id);
+    },
+    view, timeline: async () => [], log: (line) => assert.fail(line), rereadMs: 5_000,
+  });
+  const end = (marker) => [
+    ["webhook", "run.ended", "cancelled", marker],
+    ["slack", "run.ended", "cancelled", marker],
+    ["starter", "end", "cancelled", marker],
+  ];
+  const at = new Date(1_000).toISOString();
+  assert.equal(await notices.tellEnd("in-turn"), true);
+  assert.deepEqual(sent, end(at));
+  assert.equal(await notices.tellEnd("in-turn"), true);
+  assert.deepEqual(sent.splice(0), end(at));
+
+  assert.equal(await notices.tellEnd("waiting"), true);
+  assert.deepEqual(sent.splice(0), [
+    ["webhook", "run.needs_input", "input_required", `stopped:${at}`],
+    ["slack", "run.needs_input", "input_required", `stopped:${at}`],
+    ["starter", "stopped", "input_required", `stopped:${at}`],
+  ]);
+
+  const told = await notices.tellEnd("between");
+  assert.deepEqual(sent, []);
+  assert.equal(told, false);
+  assert.equal(await notices.tellEnd("between"), true);
+  assert.deepEqual(sent, end(new Date(2_000).toISOString()));
+  assert.equal(await notices.tellEnd("between"), true);
+  assert.deepEqual(sent, end(new Date(2_000).toISOString()));
 });
 
 test("a question the run was paused at reaches a person as that question, once, and its host as the pause; a phone's message queued before the pause is still sent", async () => {

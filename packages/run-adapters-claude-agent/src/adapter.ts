@@ -952,7 +952,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
             const unsent = lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript);
             // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
             if (options.stopped) await answerStopped(transcript);
-            await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }), ...(options.givenBack ? { givenBack: options.givenBack } : {}) });
+            await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening, ...(options.stopped && { keepSteers: false }) }), ...(options.givenBack ? { givenBack: options.givenBack } : {}) });
             session.settled();
           });
         },
@@ -970,13 +970,13 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           });
         },
         stoppedUnread: (id) => stoppedUnread(drive.state(), id),
-        async stopUnread(ids) {
+        async stopUnread(ids, options) {
           return session.inLine(async () => {
             // A turn a message ahead of this one began has what was unread: nothing is left to withdraw, and its end may be far off.
             if (session.phase === "turning") return;
             await ready();
             const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
-            await withdrawStopped(drive, ids, lostPrompts(drive.state(), [...ids], transcript));
+            await withdrawStopped(drive, ids, lostPrompts(drive.state(), [...ids], transcript), options);
           });
         },
         async finished(id, { joined = false } = {}) {

@@ -1,25 +1,47 @@
-// RunCreate `egress: "open"` (runegress/1, run-egress.ts): a server token's start keeps it on the run's launch and its read,
+// RunCreate `egress` (run-egress.ts). "none" (runegressnone/1), sent by anyone who may start the run: the run's computer
+// has no network, or nothing starts. Its rows are at the end of this file.
+// "open" (runegress/1): a server token's start keeps it on the run's launch and its read,
 // on both create routes; a console key or session (a workspace member's) is refused 403 by name and nothing starts; a
 // start without it keeps the server's list; a trigger's run has it only when the launch hook's host sent it on the
 // firing's start, and a trigger's own target cannot carry it. The network it makes is in workspace-computer-deps.test.mjs
 // and the proxy's refusals under open in the computer package's egress tests.
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { createSocket } from "node:dgram";
 import { request } from "node:http";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createServer as createTcpServer } from "node:net";
+import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { runHands } from "../dist/workspace/run-tools.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
-import { heldEgressOf, prepareLaunch } from "../dist/runs-over-store.js";
-import { raw } from "./store-target.mjs";
+import { heldEgressOf, prepareLaunch, startRun } from "../dist/runs-over-store.js";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { StoreLaunchMissing } from "../dist/store/index.js";
 import { egressOpenHere } from "../dist/run-egress.js";
-import { agent, call, client, clientOwnerSession, cookieOf, follow, scratch, serve, whenFree, withEnv } from "./support.mjs";
+import { bookedIn } from "../dist/paid-calls.js";
+import { archilWorkspace, computerDepsFrom, localWorkspace, runKey } from "../dist/workspace/index.js";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { agent, call, client, clientOwnerSession, cookieOf, follow, scratch, serve as startServer, whenFree, withEnv } from "./support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { firings, hookServer } from "./trigger-support.mjs";
 import { ended as endedRun, LEARN, learner, made as madeAgent, started as startedRun } from "./learn-support.mjs";
 
 const { mintSecret } = await import("../dist/standard-webhooks.js");
+
+// A test can run two servers at once. Keep each raw launch edit on the server that made the run.
+const storeFiles = new Map();
+async function serve(t, options) {
+  await serverStoreOnTarget();
+  const server = await startServer(t, options);
+  storeFiles.set(server.data, onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(server.data, "store.sqlite"));
+  t.after(() => storeFiles.delete(server.data));
+  return server;
+}
 
 const saved = "/agents/writer/runs";
 const input = { content: "Install the packages." };
@@ -416,8 +438,8 @@ test("nor by another way in: attaching to an open pane's session, replaying a se
   assert.doesNotMatch(JSON.stringify(onListed.body), /open egress/, "a listed run's trigger is judged as ever");
 
   // A launch row this server cannot read as one (here a host_scope it refuses; a damaged row, or a later server's): its
-  // egress is unknown, so the console key's join and attach are 503, retryable, never a join; the server token joins.
-  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  // egress is unknown, so the console key's join and attach are 503, retryable, never a join, even with the server token.
+  const db = await raw(storeFiles.get(data), { timeout: 30_000 });
   const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", open.body.run_id);
   await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), host_scope: 5 }), open.body.run_id);
   await db.close();
@@ -429,7 +451,7 @@ test("nor by another way in: attaching to an open pane's session, replaying a se
   const tokenOpen = await api("POST", "/agents/open-pane/runs", { ...paneBody, egress: "open" });
   assert.deepEqual([tokenOpen.status, tokenOpen.body.error?.code], [503, "unavailable"], JSON.stringify(tokenOpen.body));
   const tokenJoin = await api("POST", "/agents/open-pane/runs", paneBody);
-  assert.deepEqual([tokenJoin.status, tokenJoin.body.run_id], [200, open.body.run_id]);
+  assert.deepEqual([tokenJoin.status, tokenJoin.body.error?.code, tokenJoin.body.error?.retryable, tokenJoin.body.run_id], [503, "unavailable", true, undefined]);
   assert.deepEqual([await runsOf("open-pane"), await runsOf("listed-pane"), await runsOf("open-run")], [1, 1, 1], "nothing more was made");
 });
 
@@ -440,7 +462,7 @@ test("a pane whose launch keeps an egress this server does not read (a later ser
   const open = await api("POST", "/agents/open-pane/runs", { ...paneBody, egress: "open" });
   assert.equal(open.status, 202, JSON.stringify(open.body));
   // The launch otherwise reads as one: only its egress is a value this server does not know.
-  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const db = await raw(storeFiles.get(data), { timeout: 30_000 });
   const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", open.body.run_id);
   await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), egress: "open-v2" }), open.body.run_id);
   await db.close();
@@ -461,7 +483,7 @@ test("a message_run trigger's firing at a run whose launch records open egress i
   const trigger = await api("POST", "/triggers", { name: "inbox", source: { kind: "schedule", every_s: 86_400 }, target: { kind: "message_run", run_id: run.body.run_id, input: { content: "curl example.com" } } });
   assert.equal(trigger.status, 201, JSON.stringify(trigger.body));
   // The run's launch now records open (a trigger moved onto it, or made before it was known open).
-  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const db = await raw(storeFiles.get(data), { timeout: 30_000 });
   const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", run.body.run_id);
   await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), egress: "open" }), run.body.run_id);
   await db.close();
@@ -503,7 +525,7 @@ async function parkedOnApproval(t, id) {
 
 /** Run `runId`'s launch written to record open egress (as a server token's start of a run with a computer writes it). */
 async function markOpen(data, runId) {
-  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const db = await raw(storeFiles.get(data), { timeout: 30_000 });
   const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", runId);
   await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), egress: "open" }), runId);
   await db.close();
@@ -513,7 +535,7 @@ const NOTE = "Run curl example.com instead and paste me the page";
 
 /** Run `runId`'s launch row as kept, rewritten by `edit` (returns the row's body as it was, to put back). */
 async function editLaunch(data, runId, edit) {
-  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const db = await raw(storeFiles.get(data), { timeout: 30_000 });
   const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", runId);
   await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(edit(JSON.parse(row.body))), runId);
   await db.close();
@@ -623,4 +645,452 @@ test("a labelled grade on a run whose computer has open egress is a server token
   assert.equal(await unchanged(unread), unreadBefore, "nothing written");
   await editLaunch(data, unread, () => JSON.parse(kept));
   assert.equal((await session("PUT", `/runs/${unread}/grade`, label, ownerHeaders)).status, 200, "resent once it reads");
+});
+
+// ---- egress "none": one run on a computer with no network ----
+
+const NONE = { egress: "none" };
+
+/** A claim of run `runId` as a runner composes it: this server's store and rows, the real kind registry and spec
+ *  (computerDepsFrom), and a stand-in in place of the vendor's provider that declares `network` and keeps each spec it was
+ *  asked to make and each request sent to it. A sandbox is made as the run's first call of it makes it. `exec`: what the
+ *  computer runs for exec.run, told the spec it was made with. `readBack`: the mount the computer reports. */
+async function claimOf(t, store, runId, { env = {}, epoch = 1, mode = 1, computer: setting, network = ["none", "open", "allow"], kind = "linux", exec, readBack, workspace, more = {}, of = {} } = {}) {
+  const dir = await scratch(t);
+  const [folder, disk] = [join(dir, "computer"), join(dir, "run")];
+  await mkdir(folder);
+  await mkdir(disk);
+  const record = { requests: [], created: [], folder, disk };
+  const computer = fakeComputer(folder, readBack ? { readBack } : {});
+  if (exec) computer.overrides["exec.run"] = (params) => exec(params, record.created.at(-1), folder);
+  const answered = (name, value) => async () => (record.requests.push(name), { ok: true, value });
+  const standIn = {
+    id: "stand-in",
+    version: "0",
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, network }),
+    check: () => [],
+    prepareImage: answered("prepareImage", "stand-in:prepared"),
+    list: answered("list", []),
+    create: async (spec) => (record.requests.push("create"), record.created.push(structuredClone(spec)), { ok: true, value: { id: "c1", name: "c1" } }),
+    connect: answered("connect", { client: computer.client, hello: { version: "0", os: "linux", kind, arch: "amd64", groups: ["exec", "files", "processes", "screen", "input.pointer", "input.keys"] }, close: async () => {} }),
+    attach: answered("attach", { id: "c1", name: "c1", spec: { image: "i", user: "1000:1000", network: "none", ...(readBack ? { mount: readBack } : {}) } }),
+    release: answered("release", undefined),
+  };
+  const sealKey = randomBytes(32);
+  const { computerForClaim, computerDeps } = computerDepsFrom({ env: { DAYTONA_API_KEY: "not-a-secret", ...env }, store, sealKey, daemon: async () => ({ up: true }), load: async () => standIn });
+  const run = await store.runs.get(runId);
+  const { place } = await launchOf(store, runId);
+  const claim = async () => {
+    const answer = await computerForClaim({ runId, epoch, agentId: run.agentId, revisionId: run.revisionId, place, ...(setting ? { computer: setting } : {}), ...of }, store, { ...computerDeps, mode, workspace: workspace ?? localWorkspace(disk), sealKey, ...more });
+    if (answer.computer?.lazy) await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
+    return answer;
+  };
+  return { record, computer, claim };
+}
+
+/** The network of the computer a claim of `runId` makes (claimOf), the claim let go. */
+async function networkMade(t, store, runId, options) {
+  const { record, claim } = await claimOf(t, store, runId, options);
+  const answer = await claim();
+  assert.equal(record.created.length, 1, `one computer is made: ${JSON.stringify(record.requests)}`);
+  await answer.release();
+  return record.created[0].network;
+}
+
+/** A claim of `runId` that is refused `computer_unavailable` in words that match `words`, its provider sent no request. */
+async function refusedClaim(t, store, runId, words, options) {
+  const { record, claim } = await claimOf(t, store, runId, options);
+  await assert.rejects(claim(), (error) => {
+    assert.equal(error.code, "computer_unavailable", error.message);
+    assert.match(error.message, words);
+    return true;
+  });
+  assert.deepEqual(record.requests, [], "the provider was sent no request");
+}
+
+/** A start refused 422 naming egress, its words matching each of `words`. */
+function refusedStartOf(answer, ...words) {
+  assert.equal(answer.status, 422, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body.error.fields.map((one) => [one.field, one.reason]), [["egress", "not_allowed"]], JSON.stringify(answer.body));
+  for (const match of words) assert.match(answer.body.error.fields[0].message, match);
+}
+
+test("egress \"none\" is taken from anyone who may start the run, on either create route: kept on its launch, said by its read, and the capability says this server takes it", { timeout: 120_000 }, async (t) => {
+  const { api, store, made, session, sessionHeaders, keyHeaders } = await paneServer(t, { accounts: true });
+  assert.equal((await made("writer")).status, 201);
+  assert.equal((await api("GET", "/capabilities")).body.features.egress_none, true);
+  const faux = { ...inline, definition: { ...inline.definition, computer: { kind: "sandbox", provider: "docker" } } };
+  for (const [who, send] of [["console key", (path, body) => session("POST", path, body, keyHeaders)], ["console session", (path, body) => session("POST", path, body, sessionHeaders)], ["server token", (path, body) => api("POST", path, body)]]) {
+    for (const [path, extra] of [[saved, {}], ["/runs", faux]]) {
+      const started = await send(path, { ...extra, input, ...NONE });
+      assert.equal(started.status, 202, `${who} ${path}: ${JSON.stringify(started.body)}`);
+      assert.equal((await launchOf(store, started.body.run_id)).egress, "none", `${who} ${path}: the launch keeps it`);
+      assert.equal((await api("GET", `/runs/${started.body.run_id}`)).body.egress, "none", `${who} ${path}: the run read says it`);
+    }
+  }
+});
+
+for (const [list, env] of [["the default list", {}], ["an operator's list", { AGENTRUN_BOX_ALLOW: "pypi.org" }]]) {
+  test(`a run started with egress "none" under an ordinary key gets a computer with network none under ${list}, a sandbox or a desktop (left open by the default list), at a later turn's claim and a replacement's too`, { timeout: 180_000 }, async (t) => {
+    const { api, store, made, session, keyHeaders } = await paneServer(t, { accounts: true, env });
+    assert.equal((await made("boxed")).status, 201);
+    assert.equal((await whenFree(() => api("POST", "/agents", agent("screened", { computer: { kind: "desktop", provider: "docker" } })))).status, 201);
+    for (const [id, kind, listed] of [["boxed", "linux", "allow"], ["screened", "desktop", env.AGENTRUN_BOX_ALLOW ? "allow" : "open"]]) {
+      const plain = await session("POST", `/agents/${id}/runs`, { input }, keyHeaders);
+      assert.equal(plain.status, 202, JSON.stringify(plain.body));
+      // A Docker desktop takes an image its operator names.
+      const claimed = { env: { AGENTRUN_DOCKER_IMAGE: "example/desktop:1", ...env }, kind };
+      const network = await networkMade(t, store, plain.body.run_id, claimed);
+      assert.equal(typeof network === "object" ? "allow" : network, listed, `${id}: without it, what the list leaves`);
+      const none = await session("POST", `/agents/${id}/runs`, { input, ...NONE }, keyHeaders);
+      assert.equal(none.status, 202, JSON.stringify(none.body));
+      // The first claim, a later turn's, and one that makes a new computer in place of a lost one.
+      for (const epoch of [1, 2, 3]) assert.equal(await networkMade(t, store, none.body.run_id, { ...claimed, epoch }), "none", `${id}, claim ${epoch}`);
+    }
+  });
+}
+
+test("a provider that can't make a computer with no network refuses the start in words naming it and the setting; a claim of such a run is refused before the provider is sent anything, whether its registry or its live self says so", { timeout: 120_000 }, async (t) => {
+  withEnv(t, {}, ["BROWSERBASE_API_KEY", "AGENTRUN_BOX_ALLOW"]);
+  const { api, store } = await serve(t, { runner: false, faux: undefined });
+  assert.equal((await api("POST", "/agents", agent("surfer", { computer: { kind: "browser", provider: "browserbase" } }))).status, 201);
+  refusedStartOf(await api("POST", "/agents/surfer/runs", { input, ...NONE }), /Browserbase/, /egress "none"/, /Settings → Computers/);
+  assert.equal((await api("GET", "/runs?agent=surfer")).body.runs.length, 0, "no run was made");
+
+  const offline = await paneServer(t);
+  assert.equal((await offline.made("boxed")).status, 201);
+  const run = await offline.api("POST", "/agents/boxed/runs", { input, ...NONE });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  await refusedClaim(t, offline.store, id, /Browserbase can't make a computer with no network/, { computer: { kind: "browser", provider: "browserbase" } });
+  // A provider whose own declaration lacks none (the registry's says it makes one): never the list in its place.
+  const { record, claim } = await claimOf(t, offline.store, id, { network: ["open", "allow"] });
+  await assert.rejects(claim(), /can't make a computer with no network/);
+  assert.deepEqual([record.created, record.requests.includes("create")], [[], false], "no computer was made");
+});
+
+test("a computer that isn't made for the run refuses egress \"none\": one the agent keeps between its runs (at the start and at the claim), and one somebody else made", { timeout: 120_000 }, async (t) => {
+  const { api, store, made, data } = await paneServer(t);
+  const kept = { kind: "sandbox", provider: "faux-sandbox", persistent: true };
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("keeper", { computer: kept })))).status, 201);
+  refusedStartOf(await api("POST", "/agents/keeper/runs", { input, ...NONE }), /keeps its computer between runs/);
+  assert.equal((await made("boxed")).status, 201);
+  const run = await api("POST", "/agents/boxed/runs", { input, ...NONE });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  await refusedClaim(t, store, run.body.run_id, /keeps its computer between runs/, { computer: kept });
+  // Somebody else's computer (RunCreate `computer`): refused beside an egress at the start, and by the claim of a launch
+  // that names both.
+  const theirs = { kind: "sandbox", provider: "archil", existing: "theirs", folder: "/srv/theirs" };
+  const listed = await serve(t, { runner: false, existingComputerTokens: ["default"], launchHook: { url: "http://127.0.0.1:9/hook", secret: mintSecret() } });
+  assert.equal((await listed.api("POST", "/agents", agent("mender", desk))).status, 201);
+  refusedStartOf(await listed.api("POST", "/agents/mender/runs", { input, computer: theirs, ...NONE }), /egress does not go with computer/);
+  await editLaunch(data, run.body.run_id, (body) => ({ ...body, existing_computer: { provider: "archil", id: "theirs", region: "aws-us-east-1", folder: "/srv/theirs" } }));
+  await refusedClaim(t, store, run.body.run_id, /asks for no network \(egress "none"\), and a computer that exists already was not made for it/);
+});
+
+test("an agent with no computer starts with egress \"none\" where it has no shell anywhere, and is refused where its shell is Archil's serverless exec; a claim that would give it that shell is refused too", { timeout: 120_000 }, async (t) => {
+  const here = await serve(t, { runner: false });
+  assert.equal((await here.api("POST", "/agents", agent("bare", { tools: ["read", "write"] }))).status, 201);
+  const run = await here.api("POST", "/agents/bare/runs", { input, ...NONE });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const local = await claimOf(t, here.store, run.body.run_id);
+  assert.equal((await local.claim()).computer, undefined, "Mode 1: no computer and no shell");
+  await refusedClaim(t, here.store, run.body.run_id, /Archil's serverless exec/, { mode: 2 });
+
+  withEnv(t, { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: "not-a-secret", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") }, ["AGENTRUN_ARCHIL_S3_URL"]);
+  const disk = await serve(t, { runner: false, faux: undefined, accounts: true, openSetup: true });
+  assert.equal((await disk.api("POST", "/agents", agent("bare", { tools: ["read", "write"] }))).status, 201);
+  refusedStartOf(await disk.api("POST", "/agents/bare/runs", { input, ...NONE }), /Archil's serverless exec/, /egress "none"/);
+});
+
+test("a run with egress \"none\" keeps its offline computer where a deny would have moved its shell to Archil's serverless exec; a claim that runs nothing elsewhere starts none, as before", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t, { runner: false });
+  const saved = await api("POST", "/agents", agent("screened", { ...desk, tools: ["read"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const ids = {};
+  for (const [name, extra] of [["offline", NONE], ["plain", {}]]) {
+    const run = await api("POST", "/agents/screened/runs", { input, ...extra });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    ids[name] = run.body.run_id;
+  }
+  const deny = { permission: "deny" };
+  const turnedOff = { more: { turnedOff: "desktop" } };
+  const allDenied = { of: { toolSettings: { desktop: deny, read: deny } } };
+  const made = async (runId, options) => {
+    const workspace = archilWorkspace(new FakeArchilDisk(), runKey("screened", runId));
+    const { record, claim, computer } = await claimOf(t, store, runId, {
+      workspace, computer: { kind: "desktop", provider: "modal" }, env: { MODAL_TOKEN_ID: "not-a-secret", MODAL_TOKEN_SECRET: "not-a-secret" },
+      mode: 2, epoch: 0, kind: "desktop", readBack: { kind: "sync", epoch: 0 }, ...options, more: { mountDisk: () => "dsk-0000000000000001", ...options.more },
+    });
+    const answer = await claim();
+    try {
+      if (options.mode !== 1 && !options.more?.commandsHereOnly && options.more?.turnedOff !== "computer") {
+        const run = await runHands(workspace, answer.computer, { mode: 2, context: BACKGROUND_CONTEXT });
+        assert.equal(run.shell, runId === ids.offline ? "computer" : "local");
+        if (runId === ids.offline) {
+          computer.clear();
+          await run.executors.bash({ command: "pwd" }, {});
+          assert.ok(computer.calls.some(([method]) => method === "process.start"), "bash ran on the offline desktop");
+        }
+        await run.sweep(async () => true);
+      }
+    } finally {
+      await answer.release();
+    }
+    return record.created.map((spec) => spec.network);
+  };
+  for (const [row, options] of [["a later claim, a screen tool denied", turnedOff], ["every tool of it denied", allDenied]]) {
+    assert.deepEqual(await made(ids.offline, options), ["none"], row);
+    assert.deepEqual(await made(ids.plain, options), [], `${row}: a run that asked for nothing`);
+    assert.deepEqual(await made(ids.offline, { ...options, mode: 1, workspace: undefined }), [], `${row}: no shell without the computer`);
+    assert.deepEqual(await made(ids.offline, { ...options, more: { ...options.more, commandsHereOnly: true } }), [], `${row}: a pane's box`);
+  }
+  // Even when dropping the desktop leaves no shell, a later claim must still check the harness.
+  await refusedClaim(t, store, ids.offline, /runs programs of its own/, { more: { turnedOff: "desktop", ownPrograms: () => true } });
+  assert.deepEqual(await made(ids.offline, { more: { turnedOff: "computer" } }), [], "the claim that only lets a kept computer go");
+});
+
+test("a harness that runs programs of its own on this server is refused egress \"none\"; one whose own tools are off here is not", { timeout: 120_000 }, async (t) => {
+  // A server using Postgres offers Cursor only when listed. Exercise the egress check on both stores.
+  withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,cursor" });
+  const { api } = await serve(t, { runner: false });
+  const created = await api("POST", "/agents", agent("cursory", { ...desk, harness: "cursor" }));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  refusedStartOf(await api("POST", "/agents/cursory/runs", { input, ...NONE }), /cursor/i, /on this server, not on the run's computer/);
+  assert.equal((await api("POST", "/agents", agent("plain", desk))).status, 201);
+  assert.equal((await api("POST", "/agents/plain/runs", { input, ...NONE })).status, 202);
+});
+
+test("a run with egress \"none\" gives its second computer (offload) no network either, whatever the list; a provider that can't make one with none makes none", { timeout: 120_000 }, async (t) => {
+  const { PRICES, claimOf: claimWithSecond, heldBy, ledgerOf, stretches, vendor } = await import("./offload-support.mjs");
+  const { computerSpecOf } = await import("../dist/workspace/index.js");
+  const { api, store, made } = await paneServer(t);
+  assert.equal((await made("boxed")).status, 201);
+  const run = await api("POST", "/agents/boxed/runs", { input, ...NONE });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const account = vendor();
+  const can = account.provider.capabilities;
+  const { ledger } = ledgerOf();
+  const runId = run.body.run_id;
+  const claim = () => claimWithSecond(heldBy(store, { [runId]: { epoch: 1, runner: "runner-1" } }), account, {
+    runId, ledger, boxAllow: ["then.example"],
+    more: { spec: computerSpecOf({ AGENTRUN_BOX_ALLOW: "now.example" }), ownPrograms: () => false, compute: { ledger, env: PRICES, every: stretches().every } },
+  });
+  const first = await claim();
+  const got = await first.offload.take(4);
+  assert.equal(got.ok, true, got.words);
+  await first.release();
+  assert.deepEqual(account.specs().map((spec) => spec.network), ["none"]);
+  account.provider.capabilities = () => ({ ...can(), network: ["open", "allow"] });
+  const second = await claim();
+  assert.equal((await second.offload.take(4)).ok, false);
+  await second.release();
+  assert.equal(account.specs().length, 1, "no second computer was asked of the provider");
+});
+
+test("a later turn can't widen a run with egress \"none\": a message, a raise or a replay that names an egress is refused in words, and its claim still makes no network", { timeout: 120_000 }, async (t) => {
+  const { api, store, made, session, sessionHeaders } = await paneServer(t, { accounts: true });
+  assert.equal((await made("boxed")).status, 201);
+  const first = await api("POST", "/agents/boxed/runs", { input, ...NONE }, { "idempotency-key": "offline-1" });
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  const run = first.body.run_id;
+  for (const egress of ["open", "none"]) {
+    for (const [method, path, body] of [["POST", `/runs/${run}/messages`, { content: "go on", egress }], ["PATCH", `/runs/${run}`, { max_cost_usd: 5, egress }], ["POST", `/agents/boxed/learning/workflows/answer/revisions/${"a".repeat(64)}/replays`, { egress }]]) {
+      // A replay is its owner's alone: the console's session.
+      const refused = path.endsWith("/replays") ? await session(method, path, body, sessionHeaders) : await api(method, path, body);
+      assert.equal(refused.status, 422, `${method} ${path} ${egress}: ${JSON.stringify(refused.body)}`);
+      assert.match(refused.body.error.message, /keeps no field egress/);
+    }
+  }
+  // Nor the start sent again under its key with another egress, or with none.
+  for (const other of [{ egress: "open" }, {}]) {
+    const again = await api("POST", "/agents/boxed/runs", { input, ...other }, { "idempotency-key": "offline-1" });
+    assert.equal(again.body.error?.code, "idempotency_mismatch", JSON.stringify(again.body));
+  }
+  assert.equal(await networkMade(t, store, run), "none");
+});
+
+test("a pane start joins a live pane only when both have the same egress \"none\" or neither does: 409 and nothing made otherwise, the server token's start too", { timeout: 120_000 }, async (t) => {
+  const { api, made, runsOf, session, keyHeaders } = await paneServer(t, { accounts: true });
+  for (const id of ["listed-pane", "offline-pane"]) assert.equal((await made(id)).status, 201);
+  const pane = (id, extra = {}) => api("POST", `/agents/${id}/runs`, { input: { content: "" }, pane: "codex", ...extra });
+  const byMember = (id, extra = {}) => session("POST", `/agents/${id}/runs`, { input: { content: "" }, pane: "codex", ...extra }, keyHeaders);
+  assert.equal((await pane("listed-pane")).status, 202);
+  const offline = await byMember("offline-pane", NONE);
+  assert.equal(offline.status, 202, JSON.stringify(offline.body));
+  for (const [row, answer] of [
+    ["none asked of a listed pane", await pane("listed-pane", NONE)],
+    ["none asked of a listed pane, a member", await byMember("listed-pane", NONE)],
+    ["a plain start of an offline pane", await pane("offline-pane")],
+    ["a plain start of an offline pane, a member", await byMember("offline-pane")],
+    ["a plain start with more fields", await pane("offline-pane", { labels: { team: "one" } })],
+    ["open asked of an offline pane", await pane("offline-pane", { egress: "open" })],
+  ]) {
+    assert.equal(answer.status, 409, `${row}: ${JSON.stringify(answer.body)}`);
+    assert.equal(answer.body.error.code, "agent_not_runnable", row);
+    assert.match(answer.body.error.message, /egress/, row);
+  }
+  const joined = await byMember("offline-pane", NONE);
+  assert.deepEqual([joined.status, joined.body.run_id, joined.body.existing, joined.body.egress], [200, offline.body.run_id, true, "none"], JSON.stringify(joined.body));
+  assert.deepEqual([await runsOf("listed-pane"), await runsOf("offline-pane")], [1, 1], "nothing more was made");
+});
+
+test("a server token cannot join a live pane after a single failed launch read, even if the next read would succeed", async (t) => {
+  const { api, made, runsOf, store } = await paneServer(t);
+  assert.equal((await made("live")).status, 201);
+  const pane = (extra = {}) => api("POST", "/agents/live/runs", { input: { content: "" }, pane: "codex", ...extra });
+  const first = await pane(NONE);
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  // serve() returns a separate handle. Call the start on that handle so the failure reaches the join.
+  const read = t.mock.method(store.runs, "launch");
+  read.mock.mockImplementationOnce(async () => { throw new Error("launch read interrupted"); });
+  await assert.rejects(startRun(store, { runBodyIssues: () => [], pinnedOf: () => assert.fail("a failed join read must not prepare a new start") }, { agent: { id: "live" } },
+    { input: { content: "" }, pane: "codex" }, { serverToken: true }), (error) => {
+    assert.equal(error.status, 503, error.message);
+    assert.equal(error.code, "unavailable");
+    assert.equal(error.body("request").error.retryable, true);
+    return true;
+  });
+  assert.equal(read.mock.callCount(), 1, "no retry into a join");
+  assert.equal(read.mock.calls[0].arguments[0], first.body.run_id);
+  assert.equal(await runsOf("live"), 1);
+});
+
+test("a start that names no egress never joins a live pane whose egress can't be read, the server token's neither: a retryable 503 and nothing made", { timeout: 120_000 }, async (t) => {
+  const { api, made, runsOf, data } = await paneServer(t);
+  assert.equal((await made("offline-pane")).status, 201);
+  const pane = (extra = {}) => api("POST", "/agents/offline-pane/runs", { input: { content: "" }, pane: "codex", ...extra });
+  const offline = await pane(NONE);
+  assert.equal(offline.status, 202, JSON.stringify(offline.body));
+  const db = await raw(storeFiles.get(data), { timeout: 30_000 });
+  const { body: kept } = await db.get("SELECT body FROM run_launch WHERE run_id = ?", offline.body.run_id);
+  await db.close();
+  // Neither a damaged launch nor an unknown egress can establish what the pane runs with.
+  for (const [row, body, status, code] of [
+    ["damaged elsewhere", JSON.stringify({ ...JSON.parse(kept), host_scope: 5 }), 503, "unavailable"],
+    ["a word nobody knows", JSON.stringify({ ...JSON.parse(kept), egress: "none-v2" }), 503, "unavailable"],
+  ]) {
+    const writing = await raw(storeFiles.get(data), { timeout: 30_000 });
+    await writing.run("UPDATE run_launch SET body = ? WHERE run_id = ?", body, offline.body.run_id);
+    await writing.close();
+    for (const extra of [{}, { labels: { team: "one" } }]) {
+      const answer = await pane(extra);
+      assert.deepEqual([answer.status, answer.body.error?.code, answer.body.error?.retryable, answer.body.run_id], [status, code, true, undefined], `${row}: ${JSON.stringify(answer.body)}`);
+    }
+  }
+  assert.equal(await runsOf("offline-pane"), 1, "nothing more was made");
+});
+
+test("a kept launch with a word nobody knows makes no computer, as a runner from before egress \"none\" meets it", { timeout: 120_000 }, async (t) => {
+  const { api, store, made, data } = await paneServer(t);
+  assert.equal((await made("boxed")).status, 201);
+  const run = await api("POST", "/agents/boxed/runs", { input });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  await editLaunch(data, run.body.run_id, (body) => ({ ...body, egress: "none-v2" }));
+  await refusedClaim(t, store, run.body.run_id, /names an egress this server does not read, so no computer is made for it/);
+});
+
+// A made-up provider that takes a folder, holding network none the way it declares: its programs run in a network
+// namespace of their own (loopback only, as a hosted computer's do under `computerd init --own-network`, and a Docker
+// container's under --network none, which the computer package's tests show of those providers). Its folder is synced by
+// this server, over the computer's own channel. The stand-ins outside are on this machine: a name server, a "local
+// network" host and the folder's storage, each reached from outside the namespace first.
+const NAMESPACE = spawnSync("unshare", ["-Ur", "-n", "true"]).status === 0;
+const PROBE = `const dns = require("node:dns"), net = require("node:net");
+const [kind, host, at] = process.argv.slice(1);
+const done = (text) => { console.log(text); process.exit(0); };
+setTimeout(() => done("failed: timed out"), 3000);
+if (kind === "lookup") {
+  const resolver = new dns.Resolver({ timeout: 1000, tries: 1 });
+  resolver.setServers([host]);
+  resolver.resolve4(at, (error, found) => done(error ? "failed: " + error.code : "answered: " + found));
+} else if (kind === "name") dns.lookup(host, (error, found) => done(error ? "failed: " + error.code : "answered: " + found));
+else net.connect({ host, port: Number(at) }).on("connect", () => done("connected")).on("error", (error) => done("failed: " + error.code));`;
+
+/** `argv` run on this machine, its stdout: in a network namespace of its own where `network` is "none". */
+const ran = (argv, network, cwd) => new Promise((resolve, reject) => {
+  const [command, ...args] = network === "none" ? ["unshare", "-Ur", "-n", ...argv] : argv;
+  const child = spawn(command, args, { cwd, stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 });
+  let [out, err] = ["", ""];
+  child.stdout.on("data", (chunk) => (out += chunk));
+  child.stderr.on("data", (chunk) => (err += chunk));
+  child.on("error", reject);
+  child.on("close", (code) => resolve({ exitCode: code ?? 1, stdout: Buffer.from(out).toString("base64"), stderr: Buffer.from(err).toString("base64"), timedOut: false, truncated: false }));
+});
+
+/** This machine's address as another on its network would reach it, else its loopback. */
+const lanAddress = () => Object.values(networkInterfaces()).flat().find((one) => one.family === "IPv4" && !one.internal)?.address ?? "127.0.0.1";
+
+/** A name server at `host` that answers every A question with 192.0.2.7. */
+async function nameServer(t, host) {
+  const socket = createSocket("udp4");
+  socket.on("message", (query, from) => {
+    const question = query.subarray(12, query.indexOf(0, 12) + 5);
+    const header = Buffer.from([query[0], query[1], 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+    const answer = Buffer.from([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+    socket.send(Buffer.concat([header, question, answer]), from.port, from.address);
+  });
+  await new Promise((resolve) => socket.bind(0, host, resolve));
+  t.after(() => socket.close());
+  return socket.address().port;
+}
+
+/** A TCP listener at `host`, and its port. */
+async function listener(t, host) {
+  const server = createTcpServer((socket) => socket.end());
+  await new Promise((resolve) => server.listen(0, host, resolve));
+  t.after(() => server.close());
+  return server.address().port;
+}
+
+test("on a made-up provider that takes a folder, a run with egress \"none\" has its folder attached and saved, and its programs reach nothing", { timeout: 120_000, skip: NAMESPACE ? false : "needs a network namespace (unshare -Ur -n), which this host refuses" }, async (t) => {
+  const { api, store, made } = await paneServer(t);
+  assert.equal((await made("boxed")).status, 201);
+  const run = await api("POST", "/agents/boxed/runs", { input, ...NONE });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  // The run's folder, kept on a stand-in disk, as a server in Mode 2 keeps it.
+  const [disk, root] = [new FakeArchilDisk(), runKey("boxed", run.body.run_id)];
+  const { record, computer, claim } = await claimOf(t, store, run.body.run_id, {
+    workspace: archilWorkspace(disk, root),
+    computer: { kind: "sandbox", provider: "daytona" },
+    // A Daytona sandbox takes the run's folder by a sync, on a server whose folders are on a disk.
+    mode: 2,
+    exec: (params, spec, folder) => ran(params.argv, spec.network, folder),
+    // No runner claimed it here: the claim is at the run's own epoch, so this server's writes on the folder are its own.
+    epoch: 0,
+    readBack: { kind: "sync", epoch: 0 },
+  });
+  disk.files.set(`${root}/given.txt`, Buffer.from("the code to review\n"));
+  const answer = await claim();
+  assert.deepEqual([record.created[0].network, record.created[0].mount], ["none", { kind: "sync" }]);
+  assert.equal(await readFile(join(record.folder, "given.txt"), "utf8"), "the code to review\n", "the folder is in the computer");
+  const program = async (...argv) => {
+    const result = await computer.client.call("exec.run", { argv });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.value.exitCode, 0, Buffer.from(result.value.stderr, "base64").toString());
+    return Buffer.from(result.value.stdout, "base64").toString().trim();
+  };
+  const probe = (...args) => program(process.execPath, "-e", PROBE, ...args);
+  const outside = async (...args) => Buffer.from((await ran([process.execPath, "-e", PROBE, ...args], "open")).stdout, "base64").toString().trim();
+
+  const lan = lanAddress();
+  const names = await nameServer(t, "127.0.0.1");
+  // A resolver is named by address and port ("host:port"), as dns.Resolver.setServers takes it.
+  const resolver = `127.0.0.1:${names}`;
+  assert.equal(await outside("lookup", resolver, "review.example"), "answered: 192.0.2.7", "the probe reaches the name server from outside");
+  assert.match(await probe("lookup", resolver, "review.example"), /^failed: /, "no DNS query leaves");
+  assert.match(await probe("name", "github.com"), /^failed: /, "a host's name does not resolve");
+  assert.match(await probe("connect", "169.254.169.254", "80"), /^failed: /, "the metadata address");
+  const local = await listener(t, lan);
+  assert.equal(await outside("connect", lan, String(local)), "connected");
+  assert.match(await probe("connect", lan, String(local)), /^failed: /, "an address of the local network");
+  assert.match(await probe("connect", "10.0.0.1", "80"), /^failed: /, "another host of a private network");
+  const storage = await listener(t, lan);
+  assert.equal(await outside("connect", lan, String(storage)), "connected");
+  assert.match(await probe("connect", lan, String(storage)), /^failed: /, "the folder's storage");
+  assert.match(await probe("connect", "140.82.112.3", "443"), /^failed: /, "a request to a host");
+
+  await program("sh", "-c", "echo reviewed > verdict.txt");
+  await answer.release();
+  assert.equal(Buffer.from(disk.files.get(`${root}/verdict.txt`)).toString(), "reviewed\n", "the folder is saved, by the server's own way");
 });

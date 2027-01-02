@@ -23,7 +23,7 @@ import { ClaudeSignIns } from "../dist/claude-sign-in.js";
 import { loginTokensFor } from "../dist/claude-login-token.js";
 import { MODEL_KEYS } from "../dist/model.js";
 import { storeOn } from "./store-helpers.mjs";
-import { secretWritePath, serve, withEnv } from "./support.mjs";
+import { secretWritePath, serve, withEnv, wholeLines } from "./support.mjs";
 
 secretWritePath(["GET", "PUT", "DELETE"], /^\/settings\/claude-login$/);
 secretWritePath(["POST"], /^\/settings\/claude-login\/(login|sign-out)$/);
@@ -58,7 +58,7 @@ esac
 `,
     { mode: 0o755 },
   );
-  const calls = () => (existsSync(record) ? readFileSync(record, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
+  const calls = () => (existsSync(record) ? wholeLines(readFileSync(record, "utf8")).map((line) => JSON.parse(line)) : []);
   return { cli, dir, calls, logoutExits: (code) => writeFileSync(rc, String(code)), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 

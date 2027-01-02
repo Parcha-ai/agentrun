@@ -20,6 +20,9 @@ import { volumeDisk } from "./fixtures/server-files-volume.mjs";
 import { takeServerFiles } from "../dist/workspace/server-files.js";
 import { serverFilesKey, DiskBusy } from "../dist/store/server-files.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
+import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
+import { readLaunchBody } from "../dist/run-launch.js";
+import { armed, fakeClock, until } from "./trigger-support.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const KEY = "fake-archil-account-key-0007";
@@ -32,7 +35,7 @@ const SOURCE = "dsk-00000000000000a1";
 const WRITES = new Set(["putObject", "createObject", "appendObject", "createUpload", "uploadPart", "completeUpload", "abortUpload", "deleteObject", "deleteObjects", "exec"]);
 const md5 = (bytes) => createHash("md5").update(bytes).digest("hex");
 
-async function setup(t, { archil = true, deleteAt } = {}) {
+async function setup(t, { archil = true, deleteAt, triggerClock } = {}) {
   withEnv(t, { ARCHIL_API_KEY: KEY }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_ARCHIL_PLACEMENT"]);
   const control = archilControlFetch({ region: REGION, strict: true });
   const disks = new Map();
@@ -42,7 +45,7 @@ async function setup(t, { archil = true, deleteAt } = {}) {
     if (!disks.has(options.disk)) disks.set(options.disk, new ImportDisk(t, disks, options.disk));
     return disks.get(options.disk);
   };
-  const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"], ...(deleteAt ? { agentDeleteAt: deleteAt } : {}),
+  const server = await serve(t, { runner: false, apiOnly: true, triggerClock, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"], ...(deleteAt ? { agentDeleteAt: deleteAt } : {}),
     archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk } });
   if (archil) await saveArchilSettings(server.store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   const send = async (method, path, { workspace, token = SCOPED, body, headers = {} } = {}) => {
@@ -405,6 +408,205 @@ test("links, executable modes, times, empty folders and unusual names survive an
   writeFileSync(join(dest, "home/empty/new"), "ok");
 });
 
+for (const [source, destination] of [["755", "700"], ["700", "755"]]) {
+  test(`folder mode: an import by id keeps ${destination} when the source is ${source}`, async t => {
+    const { disk, path, put, source: oldDisk, copy } = await byId(t);
+    const folder = "home/docs";
+    const dest = join(disk.root, path, folder);
+    await put(folder + "/note", "copy");
+    chmodSync(join(oldDisk().root, path, folder), parseInt(source, 8));
+    mkdirSync(dest, { recursive: true });
+    chmodSync(dest, parseInt(destination, 8));
+    const result = await copy();
+    assert.equal(result.status, 200, result.text);
+    assert.equal(readFileSync(join(dest, "note"), "utf8"), "copy");
+    assert.deepEqual([modeOf(dest), result.body.different], [destination, ['"home/docs"']]);
+    utimesSync(dest, 100000, 100000);
+    for (const options of [{ dry: true }, { move_id: "compare" }]) {
+      const page = await copy(options);
+      assert.equal(page.status, 200, page.text);
+      assert.equal(page.body.same, false);
+      assert.deepEqual(page.body.different, ['"home/docs"']);
+      assert.equal(page.body.written, 0);
+      assert.equal(modeOf(dest), destination);
+      assert.equal(statSync(dest).mtimeMs, 100000000);
+    }
+  });
+}
+
+test("folder mode: a later page keeps an existing private parent of a copied file", async t => {
+  await serverStoreOnTarget();
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  const folder = join(dest, "home/docs");
+  for (const name of ["a", "b"]) put(src, "home/docs/" + name, name);
+  chmodSync(join(src, "home/docs"), 0o755);
+  mkdirSync(folder, { recursive: true });
+  chmodSync(folder, 0o700);
+  to.beforeRun = command => command.replace("import base64,", `import subprocess
+run = subprocess.run
+def stop_at_b(argv, **kw):
+    if argv[-2].endswith("/docs/b"):
+        raise subprocess.TimeoutExpired("cp", kw["timeout"])
+    return run(argv, **kw)
+subprocess.run = stop_at_b
+import base64,`);
+  const first = await send({});
+  assert.equal(first.body.next, "home/docs/a", first.text);
+  const afterFirst = modeOf(folder);
+  to.beforeRun = undefined;
+  const second = await send({ cursor: first.body.next });
+  assert.equal(second.body.done, true, second.text);
+  assert.deepEqual(readdirSync(folder).sort(), ["a", "b"]);
+  assert.deepEqual([afterFirst, modeOf(folder)], ["700", "700"]);
+  assert.deepEqual(second.body.different, ['"home/docs"']);
+});
+
+test("folder mode: a continuation creates each missing ancestor with its source mode", async t => {
+  await serverStoreOnTarget();
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  put(src, "home/docs/sub/a", "first");
+  put(src, "home/docs/sub/b", "next");
+  chmodSync(join(src, "home/docs"), 0o750);
+  chmodSync(join(src, "home/docs/sub"), 0o755);
+  const page = await send({ cursor: "home/docs/sub/a" });
+  assert.equal(page.status, 200, page.text);
+  assert.deepEqual(readdirSync(join(dest, "home/docs/sub")), ["b"]);
+  assert.deepEqual(["home/docs", "home/docs/sub"].map(path => modeOf(join(dest, path))), ["750", "755"]);
+  assert.deepEqual(page.body.different, []);
+  const again = await send({});
+  assert.equal(again.body.same, true, again.text);
+  assert.equal(again.body.written, 1);
+});
+
+test("folder mode: matching setgid folders compare equal on every pass", async t => {
+  await serverStoreOnTarget();
+  const { src, dest, send, reserve } = await folders(t);
+  await reserve();
+  for (const root of [src, dest]) {
+    mkdirSync(join(root, "home/docs"), { recursive: true });
+    chmodSync(join(root, "home/docs"), 0o2775);
+  }
+  for (const options of [{ dry: true }, {}, { move_id: "compare" }]) {
+    const page = await send(options);
+    assert.equal(page.status, 200, page.text);
+    assert.deepEqual(page.body.different, []);
+    assert.equal(page.body.same, true);
+    assert.deepEqual(page.body.overlap, { count: 2, same: true });
+    assert.equal(modeOf(join(dest, "home/docs")), "2775");
+  }
+});
+
+test("folder mode: a new folder inheriting setgid matches its source", async t => {
+  await serverStoreOnTarget();
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  put(src, "home/docs/item", "copy");
+  chmodSync(join(src, "home/docs"), 0o750);
+  mkdirSync(join(dest, "home"), { recursive: true });
+  chmodSync(join(dest, "home"), 0o2755);
+  const page = await send({ cursor: "home" });
+  assert.equal(page.status, 200, page.text);
+  assert.equal(readFileSync(join(dest, "home/docs/item"), "utf8"), "copy");
+  assert.equal(modeOf(join(dest, "home/docs")), "2750");
+  assert.deepEqual(page.body.different, []);
+  const again = await send({ dry: true });
+  assert.equal(again.body.same, true, again.text);
+  assert.equal(again.body.overlap.same, true);
+});
+
+for (const mode of ["700", "555"]) {
+  test(`folder mode: a new ${mode} folder receives its files and exact permissions`, async t => {
+    await serverStoreOnTarget();
+    const { src, dest, put, send, reserve } = await folders(t);
+    await reserve();
+    const folder = "home/docs";
+    put(src, folder + "/file", "data");
+    chmodSync(join(src, folder), parseInt(mode, 8));
+    try {
+      const reply = await send({});
+      assert.equal(reply.body.same, true, reply.text);
+      assert.equal(readFileSync(join(dest, folder, "file"), "utf8"), "data");
+      assert.equal(modeOf(join(dest, folder)), mode);
+      assert.equal(statSync(join(dest, folder)).uid, localOwner);
+    } finally {
+      for (const root of [src, dest]) if (existsSync(join(root, folder))) chmodSync(join(root, folder), 0o700);
+    }
+  });
+}
+
+for (const mode of ["700", "755", "555"]) {
+  test(`folder mode: a cut immediately after mkdir of a ${mode} folder and a retry`, async t => {
+    await serverStoreOnTarget();
+    const { src, dest, put, send, reserve, to } = await folders(t);
+    await reserve();
+    const folder = "home/docs";
+    put(src, folder + "/file", "data");
+    chmodSync(join(src, folder), parseInt(mode, 8));
+    to.beforeRun = command => command.replace("import base64,", `import os
+os.umask(${mode === "755" ? "0o077" : "0o022"})
+mkdir = os.mkdir
+def cut(path, *args, **kw):
+    mkdir(path, *args, **kw)
+    if path.endswith("/home/docs"):
+        os._exit(1)
+os.mkdir = cut
+import base64,`);
+    try {
+      assert.equal((await send({})).status, 424);
+      const temporary = mode === "555" && process.getuid() !== 0;
+      const made = temporary ? "755" : mode;
+      assert.equal(modeOf(join(dest, folder)), made, "permissions at mkdir");
+      to.beforeRun = undefined;
+      const retry = await send({});
+      assert.equal(retry.status, 200, retry.text);
+      assert.deepEqual(retry.body.different, temporary ? ['"home/docs"'] : []);
+      assert.equal(modeOf(join(dest, folder)), made);
+      assert.equal(statSync(join(dest, folder)).uid, localOwner);
+      assert.equal(readFileSync(join(dest, folder, "file"), "utf8"), "data");
+    } finally {
+      for (const root of [src, dest]) if (existsSync(join(root, folder))) chmodSync(join(root, folder), 0o700);
+    }
+  });
+}
+
+test("folder mode: matching permissions give a clean second pass", async t => {
+  await serverStoreOnTarget();
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  put(src, "home/docs/item", "copy");
+  mkdirSync(join(dest, "home/docs"), { recursive: true });
+  for (const root of [src, dest]) chmodSync(join(root, "home/docs"), 0o700);
+  for (const written of [1, 0]) {
+    const page = await send({});
+    assert.equal(page.body.same, true, page.text);
+    assert.deepEqual(page.body.different, []);
+    assert.equal(page.body.written, written);
+    assert.equal(modeOf(join(dest, "home/docs")), "700");
+  }
+});
+
+test("folder mode: a refused parent is made private when its child is copied", async t => {
+  await serverStoreOnTarget();
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "home/docs/item", "copy");
+  to.beforeRun = command => command.replace("import base64,", `import os
+mkdir = os.mkdir
+def refuse_once(path, *args, **kw):
+    if path.endswith("/home/docs"):
+        os.mkdir = mkdir
+        raise OSError()
+    mkdir(path, *args, **kw)
+os.mkdir = refuse_once
+import base64,`);
+  const page = await send({});
+  assert.deepEqual(page.body.refused.paths, ['"home/docs"'], page.text);
+  assert.equal(readFileSync(join(dest, "home/docs/item"), "utf8"), "copy");
+  assert.equal(modeOf(join(dest, "home/docs")), "700");
+});
+
 test("dry checks SHA-256 and conflicts without reserving or writing, same bytes stay in place", async (t) => {
   const { store, ref, src, dest, put, send, reserve } = await folders(t);
   put(src, "home/a", "aaa");
@@ -583,6 +785,7 @@ test("continuations finish the selected part and recheck a destination changed a
     if (to.requests.length === 1) put(dest, "workspace/file-0", "outside");
     return exec(request);
   };
+  to.beforeRun = expireAt("file-4");
   let page = await send({ part: "workspace" });
   assert.equal(page.body.done, false, page.text);
   assert.equal(typeof page.body.next, "string");
@@ -784,7 +987,7 @@ test("closing a move acknowledges each source and clears only that source's jour
 });
 
 test("record and verify the caller's workspace import answers", async (t) => {
-  const { url, old, runOn, src, dest, put, send, reserve, store, run } = await folders(t, "import-target");
+  const { url, to, old, runOn, src, dest, put, send, reserve, store, run } = await folders(t, "import-target");
   await reserve();
   const request = async (body) => {
     const reply = await send(body);
@@ -798,6 +1001,7 @@ test("record and verify the caller's workspace import answers", async (t) => {
   assert.equal(dry.written, 0);
   assert.equal(dry.counts.file.count, 1);
   for (let i = 0; i < 250; i++) put(src, "workspace/item-" + String(i).padStart(3, "0"), "x");
+  to.beforeRun = expireAt("item-183");
   const page = await request({ part: "workspace" });
   assert.equal(page.done, false);
   assert.match(page.next, /^workspace\/item-/);
@@ -976,6 +1180,7 @@ test("restarting at the first page retains both possible contents of an interrup
   assert.equal((await send({})).body.written, 2);
   for (let i = 0; i < 220; i++) mkdirSync(join(src, "home", "folder-" + i));
   for (const file of files) put(src, file, "replacement");
+  to.beforeRun = expireAt("folder-9");
   const first = await send({});
   assert.match(first.body.next, /^home\/folder-/);
 
@@ -992,7 +1197,7 @@ import base64,`);
   assert.equal(cut.status, 424, cut.text);
   assert.equal(readFileSync(join(dest, files[0]), "utf8"), "replacement");
   assert.equal(readFileSync(join(dest, files[1]), "utf8"), "original");
-  to.beforeRun = undefined;
+  to.beforeRun = expireAt("folder-9");
   for (const file of files) put(src, file, "latest");
   const restart = await send({});
   assert.equal(restart.body.done, false);
@@ -1179,13 +1384,14 @@ for (const problem of ["oversized", "malformed", "symlink"]) {
 }
 
 test("sync metadata follows the last page of a run and never becomes a cursor", async (t) => {
-  const { src, dest, put, send, reserve, run } = await folders(t);
+  const { src, dest, to, put, send, reserve, run } = await folders(t);
   await reserve();
   const root = `runs/${run}/work`, meta = `runs/${run}/sync.json`;
   for (let i = 0; i < 230; i++) mkdirSync(join(src, root, "folder-" + i), { recursive: true });
   const bytes = JSON.stringify({ links: { go: "folder-1" }, modes: {} });
   put(src, meta, bytes);
   const request = { part: "run", run_id: run };
+  to.beforeRun = expireAt("folder-9");
   const first = await send(request);
   assert.equal(first.body.done, false, first.text);
   assert.ok(first.body.next.startsWith(root + "/"));
@@ -1591,7 +1797,7 @@ async function splitAgent(t) {
 }
 
 test("the import command keeps its exact text", () => {
-  assert.equal(createHash("sha256").update(importCommand({})).digest("hex"), "c6b570f14c0ea33c49975005fa987d64d18703d5ac49d0ef94b291fdfbd23feb");
+  assert.equal(createHash("sha256").update(importCommand({})).digest("hex"), "cb9f49b5af77102503463bcb2762be3e0c0c859bd9bde8e56456dedadcf5b061");
 });
 
 async function preview(t) {
@@ -2025,6 +2231,28 @@ test("a preview spanning two disks counts the second disk's omissions once", asy
   assert.equal((first.body.left_out.notes ?? 0) + (last.body.left_out.notes ?? 0), 1);
 });
 
+test("a packed run is left out of the preview and both disk imports", async (t) => {
+  await serverStoreOnTarget();
+  const { send, store, run, put, diskOf, disks } = await preview(t);
+  const part = { part: "run", run_id: run };
+  await put(`runs/${run}/work/old`, "stale");
+  await store.settings.put("run_pack:" + run, { disk: SOURCE });
+  const seen = await send(part);
+  assert.equal(seen.status, 200, seen.text);
+  assert.equal(seen.body.left_out.unexportable, 1);
+  assert.equal(seen.body.counts.file.count, 0);
+  const target = disks.get(await diskOf(W1));
+  for (const from_disk of [SOURCE, undefined]) {
+    const reply = await send({ ...part, from_disk, dry: false });
+    assert.equal(reply.status, 200, reply.text);
+    const page = from_disk ? reply.body : reply.body.sources[0].parts[0];
+    assert.deepEqual(page.run_reason, { kind: "for_now", reason: "unreadable" });
+    assert.equal(reply.body.left_out.unexportable, 1);
+    assert.equal(reply.body.written, 0);
+    assert.equal(existsSync(join(target.root, agentFolderKey(reply.body.agent_id), "runs", run)), false);
+  }
+});
+
 test("a preview refuses foreign agents, runs and disks and leaves unavailable runs unread", async (t) => {
   const { send, store, run, made, agentWithRunOn, runsOf } = await preview(t);
   const other = await agentWithRunOn(OWN, W2);
@@ -2205,9 +2433,10 @@ test("automatic import of a named run whose folder is absent beside its agent's 
 });
 
 test("automatic import resumes in a run and continues to the next disk", async (t) => {
-  const { send, put, src, own, run, pinned, request } = await splitAgent(t);
+  const { to, send, put, src, own, run, pinned, request } = await splitAgent(t);
   for (let i = 0; i < 210; i++) mkdirSync(join(src, `runs/${run}/work/dir-${i}`), { recursive: true });
   put(own, `runs/${pinned}/work/later`, "second");
+  to.beforeRun = expireAt("dir-9");
   const first = await send({ ...request, part: "run" });
   assert.equal(first.status, 200, first.text);
   assert.equal(first.body.done, false);
@@ -2621,6 +2850,7 @@ for (const part of ["home", "workspace"]) test(recordTitle, async t => {
   assert.equal((await send({ part })).body.same, true);
   put(src, sync, record);
   for (let i = 0; i < 210; i++) mkdirSync(join(src, part, String(i)));
+  to.beforeRun = expireAt("9");
   const first = await send({ part });
   assert.ok(first.body.next, first.text);
   assert.ok((await takeServerFiles(store, volumeDisk(to.root, to.id), 30_000)).done);
@@ -2815,4 +3045,714 @@ test(recordTitle, async t => {
   assert.equal(reply.status, 204, reply.text);
   assert.ok(owned);
   noFolder(run, serverFolder(to, agentId));
+});
+
+async function byId(t, options) {
+  await serverStoreOnTarget();
+  const env = await setup(t, options);
+  const disk = env.source(await env.diskOf(W1));
+  const id = await env.agentWithRunOn(SOURCE, W1);
+  const [run] = await env.runsOf(id);
+  const revision = (await env.store.agents.get(id)).currentRevision;
+  const path = agentFolderKey(id);
+  const put = (file, text) => env.source().putObject(path + "/" + file, Buffer.from(text));
+  const copy = options => env.importInto(W1, { part: undefined, from_agent_id: id, to_agent_id: id, ...options });
+  return { ...env, disk, id, run, revision, path, put, copy };
+}
+
+test("an import by id keeps the folder for the agent's next launch on the workspace disk", async t => {
+  const { disk, id, run, path, put, copy, send, store, disks } = await byId(t);
+  const files = { "home/notes": "notes", "workspace/doc": "draft", [`runs/${run}/work/out`]: "result" };
+  for (const [file, text] of Object.entries(files)) await put(file, text);
+  const page = await copy();
+  assert.equal(page.status, 200, page.text);
+  assert.equal(page.body.agent_id, id);
+  assert.equal(page.body.written, 3);
+  for (const [file, text] of Object.entries(files)) assert.equal(readFileSync(join(disk.root, path, file), "utf8"), text);
+
+  const start = await send("POST", `/v2/agents/${id}/runs`, { workspace: W1, body: { input: { content: "Read doc." }, archil_disk: { disk_id: disk.id } } });
+  assert.equal(start.status, 202, start.text);
+  const runId = start.body.run_id;
+  const { archilDisk } = readLaunchBody((await store.runs.launch(runId)).body);
+  assert.equal(archilDisk.diskId, disk.id);
+  await disk.listPage(path + "/", { recursive: true });
+  const opened = await openRunWorkspace({ mode: 2, folder: "agent", agentId: start.body.agent_id, runId,
+    archil: { disk: disks.get(archilDisk.diskId), region: REGION }, log() {}, redact: value => value });
+  t.after(() => opened.end());
+  assert.equal(Buffer.from(await opened.workspace.read("doc")).toString(), "draft");
+});
+
+test("an import by id leaves listed workspace runs out of discovery, retries, comparison and preview", async t => {
+  const { disk, id, path, run, revision, runOn, put, copy } = await byId(t);
+  const current = await runOn(disk.id, id, revision, W1);
+  await disk.putObject(path + "/runs/" + current + "/work/new", Buffer.from("new"));
+  await put("home/note", "old");
+  await put("runs/" + run + "/work/old", "result");
+  for (const options of [{}, {}, { move_id: "compare", dry: true }, { dry: true }]) {
+    const page = await copy(options);
+    assert.equal(page.status, 200, page.text);
+    assert.deepEqual(page.body.sources.map(s => s.disk_id), [SOURCE]);
+    assert.equal(page.body.left_out.workspace_disk, 1);
+    assert.equal(page.body.same, true);
+    assert.equal(page.body.counts.file.count, 2);
+    assert.equal(readFileSync(join(disk.root, path, "home/note"), "utf8"), "old");
+  }
+  assert.ok(disk.requests.every(r => r.disks.source?.disk !== disk.id));
+  assert.equal((await copy({ close: true })).body.closed, true);
+});
+
+test("an import by id preserves the workspace run's edit and reports the difference", async t => {
+  const { disk, id, revision, runOn, path, put, copy } = await byId(t);
+  await put("workspace/doc", "old");
+  assert.equal((await copy()).status, 200);
+  await runOn(disk.id, id, revision, W1);
+  const file = join(disk.root, path, "workspace/doc");
+  writeFileSync(file, "new");
+  for (const dry of [false, true]) {
+    const res = await copy({ dry });
+    assert.equal(res.status, 200, res.text);
+    assert.equal(res.body.same, false);
+    assert.equal(res.body.different.length, 1);
+    assert.equal(res.body.written, 0);
+    assert.equal(readFileSync(file, "utf8"), "new");
+  }
+});
+
+test("an import by id needs a disk other than its own workspace disk", async t => {
+  await serverStoreOnTarget();
+  const env = await setup(t);
+  const disk = env.source(await env.diskOf(W1));
+  const id = await env.agentWithRunOn(disk.id, W1);
+  const before = snapshot(disk);
+  for (const dry of [false, true]) for (const from_disk of [undefined, disk.id]) {
+    const res = await env.importInto(W1, { from_agent_id: id, to_agent_id: id, dry, from_disk });
+    assert.equal(res.status, 400, res.text);
+    assert.equal(res.body.error.code, "bad_request");
+  }
+  assert.equal(disk.requests.length, 0);
+  assert.deepEqual(snapshot(disk), before);
+});
+
+test("an import by id into a second agent previews and writes without reserving or changing agents", async t => {
+  const { store, disk, put, copy, agentWithRunOn } = await byId(t);
+  const other = await agentWithRunOn(SOURCE, W1);
+  await store.learning.seed(other);
+  const rows = async () => Promise.all([store.agents.list({ archived: "any" }), store.agents.revisions(other),
+    store.triggers.list(other), store.learning.newest(other), store.learning.kept(other), store.settings.all({ prefix: "archil.import-agent." })]);
+  const before = await rows();
+  await put("home/item", "hello");
+  const dest = join(disk.root, agentFolderKey(other));
+  for (const dry of [true, false]) {
+    const page = await copy({ from_disk: SOURCE, part: "home", to_agent_id: other, dry });
+    assert.equal(page.status, 200, page.text);
+    assert.equal(page.body.agent_id, other);
+    assert.equal(page.body.written, dry ? 0 : 1);
+    assert.deepEqual(await rows(), before);
+    if (dry) assert.ok(!existsSync(dest));
+    else assert.equal(readFileSync(join(dest, "home/item"), "utf8"), "hello");
+  }
+});
+
+test("an import by id rechecks the destination after planning and before creating its folder", async t => {
+  const { disk, id, path, put, copy, store } = await byId(t);
+  await put("home/file", "one");
+  const exec = disk.importExec.bind(disk);
+  disk.importExec = async request => {
+    const plan = await exec(request);
+    if (!request.disks.target) await store.agents.archive(id, true);
+    return plan;
+  };
+  const res = await copy({ part: "home", from_disk: SOURCE });
+  assert.equal(res.status, 404, res.text);
+  assert.ok(!existsSync(join(disk.root, path)));
+});
+
+test("an import by id accepts a cursor only for its destination", async t => {
+  const { disk, id, put, copy, agentWithRunOn } = await byId(t);
+  const other = await agentWithRunOn(SOURCE, W1);
+  for (let n = 0; n < 600; n++) await put("home/file-" + n, "data");
+  disk.beforeRun = expireAt("file-4");
+  const first = await copy();
+  assert.equal(first.status, 200, first.text);
+  assert.equal(first.body.done, false);
+  for (const cursor of [first.body.next, first.body.sources[0].parts[0].next]) {
+    assert.ok(cursor);
+    for (const target of [{ to_agent_id: other }, { to_agent_id: undefined, external: { source: "crm", kind: "agent", id: "other" } }]) {
+      const res = await copy({ cursor, ...target });
+      assert.equal(res.status, 400, res.text);
+    }
+  }
+  assert.ok(!existsSync(join(disk.root, agentFolderKey(other))));
+  let page = first, written = first.body.written;
+  while (!page.body.done) {
+    const cursor = page.body.next;
+    page = await copy({ cursor });
+    assert.equal(page.status, 200, page.text);
+    assert.equal(page.body.agent_id, id);
+    assert.ok(page.body.done || page.body.next > cursor);
+    written += page.body.written;
+  }
+  assert.equal(written, 600);
+  assert.equal(readdirSync(join(disk.root, agentFolderKey(id), "home")).length, 600);
+});
+
+async function pausedImport(env, options = {}) {
+  const { disk, put, copy } = env;
+  await put("home/note", "copy");
+  const exec = disk.importExec.bind(disk);
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  let paused = false;
+  disk.importExec = async request => {
+    if (!paused && request.disks.target && existsSync(join(disk.root, request.disks.target.subdirectory))) {
+      paused = true;
+      entered.resolve();
+      await resume.promise;
+    }
+    return exec(request);
+  };
+  const page = copy({ from_disk: SOURCE, part: "home", ...options });
+  const early = await Promise.race([entered.promise, page]);
+  assert.equal(early, undefined, early?.text);
+  return { page, resume: resume.resolve };
+}
+
+test("an import by id holds off deletion until the last write, then the whole folder goes", { timeout: 20000 }, async t => {
+  withEnv(t, { AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS: "1" });
+  const env = await byId(t);
+  const { disk, id, path, send } = env;
+  const remove = () => send("DELETE", "/v2/agents/" + id, { token: OPERATOR });
+  const { page, resume } = await pausedImport(env);
+  try {
+    assert.equal((await send("POST", `/v2/agents/${id}/archive`, { token: OPERATOR })).status, 200);
+    const busy = await remove();
+    assert.equal(busy.status, 503, busy.text);
+    assert.equal(busy.body.error.retryable, true);
+  } finally {
+    resume();
+  }
+  assert.equal((await page).body.written, 1);
+  assert.equal(readFileSync(join(disk.root, path, "home/note"), "utf8"), "copy");
+  const done = await remove();
+  assert.equal(done.status, 204, done.text);
+  assert.ok(!existsSync(join(disk.root, path)));
+});
+
+test("an import by id leaves a run free to take a message during a write", { timeout: 20000 }, async t => {
+  const env = await byId(t);
+  const { page, resume } = await pausedImport(env);
+  try {
+    const message = await env.send("POST", `/v2/runs/${env.run}/messages`, { workspace: W1, body: { content: "Continue." } });
+    assert.equal(message.status, 202, message.text);
+  } finally {
+    resume();
+  }
+  assert.equal((await page).body.written, 1);
+});
+
+test("an import by id takes turns with an external reference to the same agent", async t => {
+  const env = await byId(t);
+  const { store, disk, copy } = env;
+  const external = { source: "crm", kind: "agent", id: "shared" };
+  await store.runs.createInline({ agent: { id: "shared", name: "Shared", ref: "crm:agent:shared", workspace: W1 },
+    revision: { id: "first", version: "1", kind: "agentic", body: { instructions: "Answer." } },
+    run: { id: "initial", workspace: W1 }, launch: { body: { input: { content: "Hi" } } } });
+  const { page, resume } = await pausedImport(env, { to_agent_id: undefined, external });
+  const before = disk.requests.length;
+  const second = copy({ part: "home", from_disk: SOURCE, to_agent_id: "shared" });
+  try {
+    assert.equal(await until(() => disk.requests.length !== before, 250), false);
+  } finally {
+    resume();
+  }
+  const replies = await Promise.all([page, second]);
+  for (const res of replies) assert.equal(res.status, 200, res.text);
+  assert.deepEqual(replies.map(res => res.body.written), [1, 0]);
+});
+
+test("an import by id reports a wake on preview and write and the resting run wakes once", async t => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  const clock = fakeClock(new Date().toISOString());
+  const { id, run, store, put, copy } = await byId(t, { triggerClock: clock });
+  await put("home/note", "copy");
+  const nextAt = clock.now() + 3600000;
+  await store.triggers.create({ id: "later", agentId: id, name: "Later", enabled: true,
+    source: { kind: "schedule", at: new Date(nextAt).toISOString() }, nextAt, catchupWindowS: null,
+    target: { kind: "message_run", run_id: run, input: { content: "Wake." }, wake: { by: "run", reason: "Check." } } });
+  const before = await store.triggers.list(id);
+  for (const dry of [true, false]) {
+    const res = await copy({ dry });
+    assert.equal(res.status, 200, res.text);
+    assert.equal(res.body.left_out.wake_set, 1);
+    assert.deepEqual(await store.triggers.list(id), before);
+  }
+  await armed(clock, nextAt);
+  clock.to(new Date(nextAt).toISOString());
+  const firings = () => store.triggers.firings("later");
+  await until(async () => (await firings()).some(row => row.status !== "due"), 10000);
+  clock.to(new Date(nextAt + 3600000).toISOString());
+  assert.deepEqual((await firings()).map(row => [row.status, row.runId]), [["sent", run]]);
+});
+
+test("an import by id with an explicit source leaves out workspace runs before selecting a part", async t => {
+  const { id, disk, path, run, revision, runOn, put, copy } = await byId(t);
+  const current = await runOn(disk.id, id, revision, W1);
+  await put("home/item", "text");
+  await put(`runs/${current}/work/stale`, "never copy");
+  const request = { from_disk: SOURCE, runs: [run, current] };
+  for (const dry of [true, false]) {
+    const home = await copy({ ...request, dry, part: "home" });
+    assert.equal(home.status, 200, home.text);
+    assert.equal(home.body.left_out.workspace_disk, 1);
+    assert.equal(home.body.written, dry ? 0 : 1);
+    const skipped = await copy({ ...request, dry, part: "run", run_id: current });
+    assert.equal(skipped.status, 200, skipped.text);
+    assert.equal(skipped.body.left_out.workspace_disk, 1);
+    assert.equal(skipped.body.written, 0);
+    assert.ok(!existsSync(join(disk.root, path, "runs", current)));
+  }
+});
+
+test("an import by id binds a source listing cursor even without a workspace disk", async t => {
+  await serverStoreOnTarget();
+  const { old, disk, base, send, store, agentWithRunOn } = await preview(t);
+  const other = await agentWithRunOn(SOURCE, W1);
+  fillEmpty(disk, base + "home/file-", 201);
+  const before = await store.settings.all();
+  const request = { ...automatic, external: undefined, to_agent_id: old };
+  const first = await send(request);
+  assert.equal(first.status, 200, first.text);
+  assert.equal(first.body.agent_id, old);
+  assert.equal(first.body.disk_id, null);
+  assert.equal(first.body.compared, false);
+  assert.equal(first.body.counts.file.count, 200);
+  const cursor = first.body.next;
+  assert.equal((await send({ ...request, to_agent_id: other, cursor })).status, 400);
+  const next = await send({ ...request, cursor });
+  assert.equal(next.body.counts.file.count, 1);
+  assert.equal(next.body.done, true);
+  assert.deepEqual(await store.settings.all(), before);
+});
+
+// Advance the mount's clock while listing an entry, before it is counted.
+const expireAt = (name, seconds) => command => command.replace("import base64,", `import os, time
+lstat = os.lstat
+def slow(path, *a, **kw):
+    if not apply and not cursor and path.endswith("/${name}"):
+        time.monotonic = lambda: ${seconds ? "start + " + seconds : "deadline"}
+    return lstat(path, *a, **kw)
+os.lstat = slow
+import base64,`);
+
+test("a writing page copies 500 long names with their contents and modes", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  mkdirSync(dest, { recursive: true });
+  const names = Array.from({ length: 500 }, (_, i) => String(i).padStart(80, "x"));
+  for (const name of names) {
+    put(src, "home/" + name, name);
+    chmodSync(join(src, "home", name), 0o751);
+  }
+  const page = await send({});
+  assert.equal(page.status, 200, page.text);
+  assert.equal(page.body.written, 500);
+  assert.equal(page.body.done, true);
+  assert.equal(to.requests.length, 2);
+  for (const name of names) {
+    const path = join(dest, "home", name);
+    assert.equal(readFileSync(path, "utf8"), name);
+    assert.equal(modeOf(path), "751");
+  }
+});
+
+test("a dry page uses one program for absent or equal entries and two for a conflict", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  mkdirSync(dest, { recursive: true });
+  put(src, "home/file", "one");
+  const dry = async (programs, refused) => {
+    const before = to.requests.length;
+    const page = await send({ dry: true });
+    assert.equal(page.status, 200, page.text);
+    assert.equal(to.requests.length - before, programs);
+    assert.equal(page.body.refused.count, refused);
+    if (programs === 1) assert.equal(page.body.counts.file.count, 1);
+    assert.equal(page.body.written, 0);
+    return page.body;
+  };
+  assert.deepEqual((await dry(1, 0)).different, ['"home"', '"home/file"']);
+  put(dest, "home/file", "outside");
+  assert.deepEqual((await dry(2, 1)).refused.paths, ['"home/file"']);
+  rmSync(join(dest, "home/file"));
+  put(src, "home/file", "two");
+  assert.equal((await send({})).body.written, 1);
+  assert.equal(readFileSync(join(dest, "home/file"), "utf8"), "two");
+  // Count opens on the mount so a second comparison in one process fails too.
+  to.beforeRun = command => command.replace("import base64,", `import os
+opened = set()
+open_file = os.open
+def once(path, *a, **kw):
+    if path in opened:
+        raise RuntimeError()
+    opened.add(path)
+    return open_file(path, *a, **kw)
+os.open = once
+import base64,`);
+  assert.equal((await dry(1, 0)).same, true);
+  to.beforeRun = undefined;
+  put(src, "home/file", "three");
+  assert.deepEqual((await dry(2, 0)).different, ['"home/file"']);
+  put(dest, "home/file", "outside");
+  assert.deepEqual((await dry(2, 1)).refused.paths, ['"home/file"']);
+  assert.equal(readFileSync(join(dest, "home/file"), "utf8"), "outside");
+});
+
+test("a dry page stops after 25 seconds and continues after the last counted file", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  mkdirSync(dest, { recursive: true });
+  for (const name of ["a", "b", "c"]) put(src, "home/" + name, name);
+  to.beforeRun = expireAt("b", 25);
+  const first = await send({ dry: true });
+  assert.equal(first.body.next, "home/a", first.text);
+  assert.equal(first.body.counts.file.count, 1);
+  const last = await send({ dry: true, cursor: first.body.next });
+  assert.equal(last.body.done, true);
+  assert.deepEqual(last.body.counts.file, { count: 2, bytes: 2 });
+  assert.equal(to.requests.length, 2);
+});
+
+test("a run starting during the dry program discards all counts", async t => {
+  const { old, run, store, to, src, dest, put } = await folders(t, "recipient");
+  const part = `runs/${run}/work`;
+  put(src, part + "/a", "changed");
+  mkdirSync(dest, { recursive: true });
+  const working = { kind: "for_now", reason: "working" };
+  const page = await copyAgentFolder({ disk: to, region: REGION, fromDisk: SOURCE, fromAgent: old,
+    agentId: "recipient", workspace: W1, settings: store.settings, part,
+    runs: [run], move: "move", cursor: "", dry: true, close: false, reserve: async () => assert.fail(),
+    runReason: async () => to.requests.length ? working : undefined });
+  assert.deepEqual(page.run_reason, working);
+  assert.deepEqual(page.left_out, { unexportable: 1 });
+  assert.equal(page.counts.file.count + page.counts.folder.count, 0);
+  assert.equal(to.requests.length, 1);
+});
+
+test("dry totals match across page boundaries for missing, matching and extra entries", async t => {
+  const { execFileSync } = await import("node:child_process");
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  mkdirSync(dest, { recursive: true });
+  put(src, "home/a", "abc");
+  chmodSync(join(src, "home/a"), 0o755);
+  symlinkSync("a", join(src, "home/b"));
+  execFileSync("mkfifo", [join(src, "home/pipe")]);
+  put(src, "home/.claude.json", "ignored");
+  put(src, "home.sync.json", "{");
+  writeFileSync(Buffer.concat([Buffer.from(join(src, "home/z")), Buffer.of(255)]), "bad");
+  for (const state of ["empty", "equal", "extra"]) {
+    if (state === "equal") {
+      put(dest, "home/a", "abc");
+      chmodSync(join(dest, "home/a"), 0o755);
+      symlinkSync("a", join(dest, "home/b"));
+    }
+    if (state === "extra") put(dest, "home/other", "extra");
+    for (const split of [false, true]) {
+      to.beforeRun = split ? expireAt("b") : undefined;
+      const first = await send({ dry: true });
+      assert.equal(first.status, 200, first.text);
+      assert.equal(first.body.done, !split);
+      const pages = [first.body];
+      if (split) {
+        assert.equal(first.body.next, "home/a");
+        const last = await send({ dry: true, cursor: first.body.next });
+        assert.equal(last.body.done, true, last.text);
+        pages.push(last.body);
+      }
+      const sum = read => pages.reduce((total, p) => total + read(p), 0);
+      for (const [kind, bytes] of [["file", 3], ["link", 1], ["folder", 0]]) {
+        assert.equal(sum(p => p.counts[kind].count), 1);
+        assert.equal(sum(p => p.counts[kind].bytes), bytes);
+      }
+      assert.equal(sum(p => p.programs), 1);
+      assert.equal(sum(p => p.left_out.pipe ?? 0), 1);
+      assert.equal(sum(p => p.left_out.sign_in ?? 0), 1);
+      assert.equal(sum(p => p.refused.count), 2);
+      assert.equal(sum(p => p.overlap.count), state === "empty" ? 0 : 3);
+      assert.ok(pages.every(p => p.overlap.same));
+      assert.equal(sum(p => p.extra), state === "extra" ? 1 : 0);
+    }
+  }
+});
+
+async function writePages(send) {
+  const pages = [];
+  let cursor;
+  do {
+    const page = await send({ cursor });
+    assert.equal(page.status, 200, page.text);
+    assert.equal(page.body.refused.count, 0);
+    assert.ok(page.body.done || (page.body.next && page.body.next !== cursor));
+    pages.push(page.body);
+    cursor = page.body.next;
+  } while (cursor);
+  return pages;
+}
+
+test("the server trims an overestimate and resumes behind the last permitted random name", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  mkdirSync(dest, { recursive: true });
+  const names = Array.from({ length: 650 }, () => randomBytes(96).toString("hex")).sort();
+  // Even an estimate that lets the entire tree through cannot exceed the command limit.
+  to.beforeRun = command => command.replace("used >= 40000", "False");
+  const exec = to.importExec.bind(to);
+  const plans = [];
+  to.importExec = async request => {
+    const result = await exec(request);
+    const reply = JSON.parse(result.stdout);
+    if (reply.plan) plans.push(reply.plan.length);
+    return result;
+  };
+  for (const version of ["first", "replacement"]) {
+    for (const name of names) put(src, "home/" + name, version + name);
+    plans.length = 0;
+    const pages = await writePages(send);
+    assert.equal(plans[0], 650);
+    assert.ok(pages.length > 1);
+    let copied = 0;
+    for (const page of pages) {
+      assert.equal(page.written, page.counts.file.count);
+      assert.ok(page.written > 0);
+      copied += page.written;
+      if (!page.done) assert.equal(page.next, "home/" + names[copied - 1]);
+    }
+    assert.equal(copied, 650);
+    assert.deepEqual(readdirSync(join(dest, "home")).sort(), names);
+    for (const name of names) assert.equal(readFileSync(join(dest, "home", name), "utf8"), version + name);
+  }
+  for (const request of to.requests) assert.ok(Buffer.byteLength(request.command) < 80_000);
+});
+
+test("a full pending page stays invisible on preview and is cleaned on retry", async t => {
+  const { src, dest, put, send, reserve, to, store } = await folders(t);
+  await reserve();
+  mkdirSync(join(dest, "home"), { recursive: true });
+  for (let i = 0; i < 500; i++) put(src, "home/file-" + i, String(i));
+  to.beforeRun = command => command.replace("os.replace(tmp, final)", "os._exit(1)");
+  assert.equal((await send({})).status, 424);
+  const journal = async () => (await store.settings.all({ prefix: "archil.import-move." }))[0].value;
+  const pending = await journal();
+  assert.equal(Object.keys(pending.pending).length, 500);
+  const [staged] = readdirSync(join(dest, "home"));
+  assert.match(staged, /^\.import-/);
+  to.beforeRun = undefined;
+  const dry = await send({ dry: true });
+  assert.equal(dry.body.extra, 0, dry.text);
+  assert.equal(dry.body.counts.file.count, 500);
+  assert.deepEqual(dry.body.overlap, { count: 1, same: true });
+  assert.ok(dry.body.different.every(path => !path.includes(staged)));
+  assert.ok(existsSync(join(dest, "home", staged)));
+  assert.deepEqual(await journal(), pending);
+  const pages = await writePages(send);
+  assert.equal(pages.reduce((n, page) => n + page.written, 0), 500);
+  assert.equal(readdirSync(join(dest, "home")).length, 500);
+  for (let i = 0; i < 500; i++) assert.equal(readFileSync(join(dest, "home/file-" + i), "utf8"), String(i));
+});
+
+test("three interrupted pages retain earlier staging names until a complete retry", async t => {
+  const { src, dest, put, send, reserve, to, store } = await folders(t);
+  await reserve();
+  mkdirSync(join(dest, "home"), { recursive: true });
+  const names = Array.from({ length: 1800 }, () => randomBytes(60).toString("hex")).sort();
+  for (const name of names) put(src, "home/" + name, name);
+  const exec = to.importExec.bind(to);
+  const staged = [];
+  let cursor;
+  for (let cut = 0; cut < 3; cut++) {
+    let planned = false;
+    to.importExec = async request => {
+      if (!planned) {
+        planned = true;
+        return exec(request);
+      }
+      const [{ value }] = await store.settings.all({ prefix: "archil.import-move." });
+      const pending = Object.keys(value.pending);
+      assert.ok(pending.length > 100);
+      for (const name of staged) assert.ok(value.cleanup.includes(name));
+      cursor = pending.sort().at(-1);
+      const name = "home/" + value.pending[cursor][2];
+      staged.push(name);
+      put(dest, name, "partial");
+      return { exitCode: 137, stdout: "", stderr: "" };
+    };
+    const reply = await send({ cursor });
+    assert.equal(reply.status, 424, reply.text);
+    assert.equal(staged.length, cut + 1);
+  }
+  to.importExec = exec;
+  const pages = await writePages(send);
+  assert.equal(pages.reduce((n, page) => n + page.written, 0), 1800);
+  assert.deepEqual(readdirSync(join(dest, "home")).sort(), names);
+  for (const name of names) assert.equal(readFileSync(join(dest, "home", name), "utf8"), name);
+  for (const request of to.requests) assert.ok(Buffer.byteLength(request.command) < 80_000);
+});
+
+test("large staging records are read without deletes and removed in bounded batches", async t => {
+  const { src, dest, put, send, reserve, to, store } = await folders(t);
+  await reserve();
+  put(src, "home/a", "one");
+  assert.equal((await send({})).body.written, 1);
+  const [{ key, value }] = await store.settings.all({ prefix: "archil.import-move." });
+  const cleanup = Array.from({ length: 2200 }, () => "home/.import-" + randomUUID());
+  for (const close of [false, true]) {
+    for (const name of cleanup) put(dest, name, "partial");
+    await store.settings.put(key, { ...value, cleanup });
+    const dry = await send({ dry: true });
+    assert.equal(dry.body.extra, 0, dry.text);
+    assert.equal(dry.body.same, true);
+    assert.equal(readdirSync(join(dest, "home")).length, 2201);
+    const before = to.requests.length;
+    const result = await send({ close });
+    assert.equal(result.status, 200, result.text);
+    assert.ok(to.requests.slice(before).filter(r => !r.disks.source).length >= 2);
+    assert.deepEqual(readdirSync(join(dest, "home")), ["a"]);
+    assert.deepEqual(await store.settings.get(key), close ? undefined : value);
+  }
+  for (const request of to.requests) assert.ok(Buffer.byteLength(request.command) < 80_000);
+});
+
+test("equal long paths fill the plan reply without taking permit space", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  const prefix = "home/" + ("d".repeat(200) + "/").repeat(6);
+  for (let i = 0; i < 3000; i++) {
+    for (const root of [src, dest]) put(root, prefix + i, "x");
+  }
+  const sizes = [];
+  const exec = to.importExec.bind(to);
+  to.importExec = async request => {
+    const result = await exec(request);
+    if (JSON.parse(result.stdout).plan) sizes.push(Buffer.byteLength(result.stdout));
+    return result;
+  };
+  const pages = await writePages(send);
+  assert.equal(pages.length, 2);
+  assert.ok(sizes[0] >= 3 * 1024 * 1024 && sizes[0] < 4 * 1024 * 1024);
+  assert.equal(pages.reduce((n, page) => n + page.counts.file.count, 0), 3000);
+  assert.equal(pages.reduce((n, page) => n + page.overlap.count, 0), 3007);
+  assert.ok(pages.every(page => page.same && page.written === 0));
+});
+
+test("a first file too slow for planning is refused on a dry page too", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  mkdirSync(dest, { recursive: true });
+  put(src, "home/slow", "abc");
+  to.beforeRun = command => command.replace("import base64,", `import os, signal
+open_file = os.open
+def slow(path, *a, **kw):
+    if path.endswith("/slow") and signal.getitimer(signal.ITIMER_REAL)[0] <= 35:
+        raise TimeoutError()
+    return open_file(path, *a, **kw)
+os.open = slow
+import base64,`);
+  for (const dry of [true, false]) {
+    const page = await send({ cursor: "home", dry });
+    assert.equal(page.status, 200, page.text);
+    assert.equal(page.body.done, true);
+    assert.equal(page.body.written, 0);
+    assert.deepEqual(page.body.refused, { count: 1, paths: ['"home/slow" this file is too large to move in one call'] });
+  }
+});
+
+test("a dry page plans a conflict with the full time of a plan", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "home/a", "same"); put(dest, "home/a", "same");
+  put(src, "home/b", "one"); put(dest, "home/b", "outside");
+  // Each open of "a" takes ten seconds of the page's clock.
+  to.beforeRun = command => command.replace("import base64,", `import os, time
+real = time.monotonic
+spent = [0]
+time.monotonic = lambda: real() + spent[0]
+open_file = os.open
+def slow(path, *a, **kw):
+    if str(path).endswith("/home/a"):
+        spent[0] += 10
+        if time.monotonic() >= deadline:
+            raise TimeoutError()
+    return open_file(path, *a, **kw)
+os.open = slow
+import base64,`);
+  const page = await send({ cursor: "home", dry: true });
+  assert.equal(page.status, 200, page.text);
+  assert.equal(page.body.done, true);
+  assert.deepEqual(page.body.refused, { count: 1, paths: ['"home/b"'] });
+  assert.deepEqual(page.body.overlap, { count: 2, same: false });
+  assert.equal(page.body.counts.file.count, 2);
+  assert.equal(to.requests.length, 2);
+});
+
+test("a dry conflict gives the plan a fresh first-file budget for a replacement", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "home/large", "original");
+  assert.equal((await send({})).body.written, 1);
+  put(src, "home/large", "replacement");
+  const before = to.requests.length;
+  // Run the page clocks and real alarms twenty times faster. Reading both
+  // sides takes twenty page seconds, within one plan's budget but not twice.
+  to.beforeRun = command => command.replace("import base64,", `import os, signal, time
+monotonic, wall, timer, open_file = time.monotonic, time.time, signal.setitimer, os.open
+origin, epoch = monotonic(), wall()
+time.monotonic = lambda: origin + 20 * (monotonic() - origin)
+time.time = lambda: epoch + 20 * (monotonic() - origin)
+signal.setitimer = lambda kind, seconds: timer(kind, seconds / 20)
+def large(path, *a, **kw):
+    if path.endswith("/home/large"):
+        time.sleep(10 / 20)
+    return open_file(path, *a, **kw)
+os.open = large
+import base64,`);
+  const page = await send({ dry: true, cursor: "home" });
+  assert.equal(page.status, 200, page.text);
+  assert.equal(page.body.done, true, page.text);
+  assert.deepEqual(page.body.refused, { count: 0, paths: [] });
+  assert.deepEqual(page.body.different, ['"home/large"']);
+  assert.deepEqual(page.body.overlap, { count: 1, same: false });
+  assert.equal(to.requests.length - before, 2);
+  assert.equal(readFileSync(join(dest, "home/large"), "utf8"), "original");
+});
+
+test("automatic import reports an unreadable launch even when its disk is readable", async t => {
+  const { send, old, revision, store } = await splitAgent(t);
+  const id = "unreadable-run";
+  const body = { place: { mode: "runner" }, input: { content: "Hi" }, files_from_run: false,
+    archil_disk: { disk_id: SOURCE, kind: "launch", region: REGION } };
+  assert.equal(readLaunchBody(body), undefined);
+  await store.runs.create({ id, agentId: old, revisionId: revision, workspace: W1 }, { body });
+  const claim = await store.claim(id, "runner", { leaseMs: 60_000 });
+  await store.runs.update(claim, { state: "ended", endedAt: Date.now() });
+  const reply = await send({ ...automatic, part: "run", runs: [id] });
+  assert.equal(reply.status, 200, reply.text);
+  const part = reply.body.sources.flatMap(source => source.parts).find(part => part.run_id === id);
+  assert.deepEqual(part.run_reason, { kind: "for_now", reason: "unreadable" });
+  assert.equal(part.same, false);
+  assert.equal(reply.body.written, 0);
+});
+
+test("automatic import reports a missing launch separately from a diskless launch", async t => {
+  const { send, old, revision, store, runOn } = await splitAgent(t);
+  const id = "missing-launch";
+  await store.runs.create({ id, agentId: old, revisionId: revision, workspace: W1 });
+  const claim = await store.claim(id, "runner", { leaseMs: 60_000 });
+  await store.runs.update(claim, { state: "ended", endedAt: Date.now() });
+  const empty = await runOn(undefined, old, revision, W1);
+  const reply = await send({ ...automatic, part: "run", runs: [id, empty] });
+  assert.equal(reply.status, 200, reply.text);
+  const parts = reply.body.sources.flatMap(source => source.parts);
+  assert.deepEqual(parts.find(part => part.run_id === id).run_reason, { kind: "for_now", reason: "unreadable" });
+  assert.equal(parts.find(part => part.run_id === empty).run_reason, undefined);
+  assert.equal(reply.body.left_out.unexportable, 1);
+  assert.equal(reply.body.left_out.fallback_missing, 1);
 });

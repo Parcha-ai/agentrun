@@ -1517,6 +1517,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const gate = options.gate;
     // The gate is asked once the call's `seen` record is in the log: a call the gate parks is found again on a resume.
     const bridge = toolBridge(ctx, options.tools, {
+      // A lost MCP client cuts the call. The turn decides whether to leave the run open as the host closes.
+      endsAlone: true,
       ...(gate ? { gate: async (call: GateCall) => (await journal.flush(), gate(call)) } : {}),
       beforeNever: () => journal.flush(),
       ...(options.resultBudget ? { budget: options.resultBudget } : {}),

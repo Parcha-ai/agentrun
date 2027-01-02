@@ -1736,8 +1736,8 @@ answer gives them (`agent37`, `archil`, `daytona`, `e2b`, `fly`, `freestyle`, `g
 the agent's size or `AGENTRUN_BOX_CPUS` and `AGENTRUN_BOX_MEMORY`). A figure that isn't recorded is not set. The server
 reads them once for each computer, at the first command that finds them recorded, and anew for a computer that replaces
 it. A sandbox that starts only when the run first uses it has no recorded size until it is up, so a command that starts
-it has none of them. The agent's own persistent computer, a paired computer, a second computer a command is sent to and
-the terminals of a CLI's pane have none either. Node's `os.availableParallelism()` and `node --test` don't read these
+it has none of them. The agent's own persistent computer, a paired computer and the terminals of a CLI's pane
+have none either. Node's `os.availableParallelism()` and `node --test` don't read these
 variables and still count the machine's processors: pass `node --test --test-concurrency="$(nproc)"`.
 
 An agent's computer is not the only way it gets a browser: every agentic run gets the `browser` tool by default,
@@ -2354,8 +2354,13 @@ box region. If that key is missing, cleanup stays pending for a later sweep. A c
 
 **Previewing a workspace disk import (experimental).** A preview of an import lists the source where nothing
 can be compared yet. Send `POST /v2/workspace/disk/import` with the server's token and `AgentRun-Workspace`.
-Include `dry: true`, `from_agent_id`, the `runs` you vouch for, the destination agent's `external` reference and
-a `move_id`. Omit `from_disk` to discover the disks and preview home, workspace and the listed runs' work folders.
+Include `dry: true`, `from_agent_id`, the `runs` you vouch for and a `move_id`. Name the destination with exactly
+one of `external` or `to_agent_id`. The latter copies to an existing, unarchived agent in this workspace and
+reserves no id. To keep the same agent, set `to_agent_id` to `from_agent_id`. Discovery then excludes the
+workspace disk and counts listed runs already there in `left_out.workspace_disk`. With no other source disk
+the request returns 400. Keep the same destination when continuing a page.
+
+Omit `from_disk` to discover the disks and preview home, workspace and the listed runs' work folders.
 With `from_disk`, choose a `part` (`home`, `workspace` or `run` with a listed `run_id`) and give `from_region`
 if the source is outside the default region. Follow `next` as `cursor` until `done`.
 
@@ -2574,6 +2579,32 @@ four observations, with at most one report per reason and phase every five secon
 Missing rows give no assurance. This covers the adapter loop, including CLI adapters. It does not establish
 confinement of a CLI's own descendants, interactive panes, workflow code or external services.
 
+**One run with no network.** A run started with `egress: "none"` has no network in the programs on its computer,
+whatever `AGENTRUN_BOX_ALLOW` says: no request to a host, no name lookup, and no way to the provider's metadata address,
+the local network or the storage the run's folder is kept on (the folder is still saved, by its own way). It does not
+cover the tools that work on the server (web search, web fetch, the browser tool, MCP servers): those are the agent's own
+setting. Anyone who may start the run may send it, since it only narrows. It is kept for the run: every claim and turn of
+it, an audit's shadow and every replay of it, its owner's too; a message or a cap raise that names `egress` is refused; a
+pane start joins a live pane only when both have it or neither does; and the run starts no team workers. A run that
+can't be held to it never gets the list instead. Its start is refused 422, or, where what it would use changed since, its
+claim, before the provider is sent anything:
+
+- a computer whose provider makes no network `none`: a browser or a phone of a vendor's, and a paired computer;
+- a computer the agent keeps between its runs, or one that exists already, neither made for the run;
+- a shell on Archil's serverless exec (an agent with no computer, or with one that doesn't mount the folder, on a server
+  whose folders are on Archil), since it has a network;
+- a harness that runs programs of its own on the server: Cursor, and a recipe or module harness that does not refuse its
+  own tools;
+- a native job and a workflow run.
+
+On a server whose folders are on Archil, its computer that holds the shell stays on where a deny of its tools would
+otherwise turn it off (the denied tools are still refused), since the shell would move to a place with a network.
+
+The second computer such a run takes for a heavy command (`offload`, below) has no network either, or none is made.
+
+An agent with no computer and no shell takes it. `capabilities.features.egress_none` says the server takes the word; a
+runner from before it makes no computer for such a run.
+
 **One run's open egress.** A run started with `egress: "open"` reaches the public internet in place of the list, where
 its computer's provider makes an open network through its egress proxy; a provider that makes none keeps the list, and
 `AGENTRUN_BOX_ALLOW=none` still means no network. Only a server token sends it: the host decides which runs get it, and any other
@@ -2592,7 +2623,7 @@ the default refusal. While its launch can't be read, an answer with a note is a 
 caller gets 409 (`not_continuable`, reason `open_egress`) and nothing is written, or a retryable 503 while the launch
 can't be read; a grade without one goes through. A learning replay of such a run that the server starts (a claim's check) carries its egress, on its own
 run's list; one the owner asks for runs on that list without it. A replay reserved before this version runs without open egress. A pane with open egress is told the workspace disk's `desk/AGENTS.md` and agent `AGENTS.md` as its start read them at every later claim (a wake, a move), so a file written there after its start doesn't reach it. Its first claim keeps them whole or not at all: when one can't be read in time, the claim starts no CLI and a later claim reads them again, up to four claims, after which the run fails saying its instruction layers could not be read. The same goes when a key granted to the agent in 1Password can't be read in time to cut it from them, and the run then fails saying the keys could not be read. A folder with no AGENTS.md is no layer, and a pane that starts on no workspace disk keeps none, so a disk made later isn't read for it. It is told them as kept, cut of what the run carries, as a wake is. Codex panes on every network treat the working folder as untrusted on start and wake. They skip `.codex/config.toml` and set `project_doc_max_bytes` to zero to skip project instructions, including nested and fallback files. A `message_run` trigger, whose firings are its own, targets no such run. A launch that does not read just now, or does not read as one, is a
-retryable 503 for such a caller, never taken for a launch without egress. A run whose computer resolves to none (and a native job or workflow run) is refused the field,
+retryable 503 for such a caller, never taken for a launch without egress. A run whose computer resolves to none (and a native job or workflow run) is refused `open`,
 422. `capabilities.features.egress_open` is true only where the list is not `none` and a provider set up here, with no
 run refused it, makes an open network through its proxy for a computer the list would not leave open already (a sandbox
 under any list; a desktop or Local Chrome only under a list the operator set).
@@ -3562,6 +3593,12 @@ is used in its place.
   still state a charge. With no quoted or reported price, usage shows an unknown cost and the cap counts
   the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`
   with the model id and why: `no_price_read`, `no_table`, `unit_unknown` or `input_not_countable`.
+  Only `no_price_read` adds `read`: `no_answer` (no reply), `error`, `unreadable` (no JSON body),
+  `other_shape` (no prices list or an unusable entry), `not_listed` (no matching entry) or `zero` (a zero price).
+  The line counts jobs by model, reason and read. On MCP, `fal_unpriced_end` logs each such job once with
+  `stated=cost` (including zero), `units` (positive numeric billable units without a cost), `none` (neither)
+  or `unread` (reply lost or job still open at claim settlement). Failed, refused, replayed and unsent jobs
+  have no end line.
   Session endpoints and the two OpenRouter
   video routers remain excluded from unpriced submission. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent
@@ -4314,6 +4351,8 @@ release reads nothing there and still parks on the ask.
 Sign in once in one of an agent's runs (for now, through the run's browser while it runs), and every later run of that
 agent starts from that signed-in browser. Sign-ins are kept per agent, never shared between agents, and the server
 picks which one a run gets, never the model.
+
+A run that a lead started begins with its browser signed out.
 
 - **Where the cookies are.** At the browser's vendor: a Browserbase context, or a Kernel profile under a random name
   (`agentrun-` and 24 hex digits: Kernel's names are its account's, so a name derived from the agent would be any
@@ -5637,6 +5676,10 @@ Where it fits, git's history goes along, with whatever was ever committed. Git's
 `.netrc` and the like), files that hold a value the server keeps secret, and links that lead out of the repository stay
 behind, and the answer names them. The computer has the network the run's launch holds, or none, and none of the run's keys.
 
+The command reads `AGENTRUN_CPUS`, `AGENTRUN_MEMORY_MB` and `OMP_NUM_THREADS` from the size asked for, with one thread
+per processor. On a kept computer these are `2`, `4096` and `2`. A large Node program (a type check, a build) can run out
+of memory there unless you set `NODE_OPTIONS=--max-old-space-size` to a number of MB below `AGENTRUN_MEMORY_MB`.
+
 The answer is the exit code and the end of the output. The whole log (its first 16 MB) and the `files` asked for, at most
 50 MB, are written into a new folder under `offload/` in the run's folder, as plain files. The computer is let go once the command ends, and at the run's rest,
 end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time, from its create's answer up to when it is first let go, is on the run's cap and in
@@ -5780,8 +5823,15 @@ restart, and no runner needs the setting. A runner of an earlier version holds a
 
 A lead with a spend cap gives each worker a cap that fits in what is left of it. A worker may list its team and message it,
 and starts nobody. A person's stop of the lead ends its workers. A lead that its host has paused keeps them
-(`features.host_stop_team`). When a person messages a stopped worker, the lead can
-message it again. A stopped lead hears only about workers that finish after a person messages the lead again.
+(`features.host_stop_team`). A stopped lead hears only about workers that finish after a person messages the lead
+again.
+
+A worker that its person stopped (its page's Stop, Esc in its terminal, or the host's stop in their name)
+takes no messages from its team until that person writes to it. The sender's agent is told "This worker takes no
+messages from its team until its person writes to it.", and a message that was still waiting when the person stopped is
+never read by the model. The list says such a worker is `waits` (a cancelled one stays ended), and the lead's wake tells
+it once that the run waits. A worker that only finished its turn, broke off by itself or was paused by its host is as
+before. A cancelled worker takes no more messages.
 The lead's run says how many workers it started, as `team: {workers}`, and a
 worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither. A lead
 at rest says `waiting` beside `workers`: how many of them only their person can move on, once no other is at work.
@@ -5840,6 +5890,8 @@ as they do for any run. The agent is told both paths, and its commands have the 
   (20,000 entries, 2 GB) count for the agent's folder and the run's together.
 - **What it leaves out.** Workflows, terminals, media programs, runs on a computer that is there already, runs of an agent
   with a synced project, and runs a host starts for a caller of its own (`host_scope`).
+- **Skills.** To the run's file tools, `.agents/` in the agent's folder is the run's own: they read the skills of the run's
+  revision there, never what lies in the folder, and write none. The shell is not held by this.
 - **What it asks a person's device for.** An entry for their calendar and a yes, and nothing else: what the run writes stays
   in the folder its agent's other runs read.
 - **Who may share it.** A run started with it can read all of its agent's folder, and the folders of the agent's other
@@ -5849,6 +5901,16 @@ as they do for any run. The agent is told both paths, and its commands have the 
 - **Turning it on and off.** Set it on every server once they and every runner run this version. A run keeps what it was
   started with; a team's worker does as its lead. A run started with it that goes on under an earlier version starts in
   its own folder there: its agent's files stay, and that run doesn't see them.
+
+**The whole workspace's disk.** A start may ask for it with `one_file_system: "workspace"`, from a server token alone.
+The switch above has nothing to do with it. No computer mounts the disk itself yet, so `capabilities.features.whole_disk`
+is false, and such a start is refused, naming the computer. A run that somebody outside the workspace can start or wake
+is never given the whole disk. It starts without it: with its agent's folder alone, and its read says `agent`, or in a
+folder of its own where it takes no agent's folder (see what the switch leaves out, above). A run that has the whole disk
+is woken by the clock and by its workers' news alone. A wake or a message trigger on anything else is refused as it is
+set; one on record is put to rest when it comes due, and a message that comes all the same opens a run of its own. An
+event for a run that waits on a person (an answer, an approval, its cap, or the question its host paused it at), that a
+person stopped, that was cancelled or that is archived is skipped, and opens nothing.
 
 #### Conversations: one run per sender thread
 
@@ -6248,7 +6310,10 @@ to check out and is told so.
 A template package makes a working agent in one call: its definition, its skills and rules, and its triggers, from a
 folder the server ships. `GET /v2/templates` lists them; `GET /v2/templates/{name}` reads one whole (its instructions and
 every skill file, as an import shows them); `POST /v2/templates/{name}/apply` with `{parameters, overrides?: {model}}`
-makes one, or nothing when a check fails (a trigger refused archives the agent it made). A
+makes one, or nothing when a check fails (a trigger refused archives the agent it made). A server token may add
+`default_sandbox`, the id of the sandbox provider the agent gets where the package asks for a shell or a sandbox: the
+plan (`dry_run: true`) shows it, the apply writes it as the agent's `computer`, and a provider this server can't give
+refuses both. Without it the server picks. A
 package's `version` is SemVer and never `definition.version`, the agent's revision number. A package's `composio` trigger names its
 need's toolkit as its `server` (`server: github` for a required `{source: composio, toolkit: github}` need), and apply makes it
 on the saved Composio server that need maps to, its `config` filled from the parameters it names
@@ -6305,7 +6370,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `DELETE /runs/{id}` | This server's own route (`x-agentrun-serve: "purge/1"`): [purges](#purging-a-run-or-an-agent-made-here) a run that is not live, its cost kept in every total. `204`, again on a second `DELETE`; a live run or one awaiting final usage is `409 run_not_final`, and every route of a purged run is `410 purged` but its usage (`runusage/8`). |
 | `DELETE /agents/{id}/sign-ins/{key}` | This server's own route (`x-agentrun-serve: "signins/1"`): forgets one of the agent's [saved sign-ins](#saved-sign-ins), at its vendor and here. `409 sign_in_held` while a run that was handed it is running, and for the vendor's settle window after such a run ends or parks. |
 | `POST /agents/{id}/runs`, `GET /agents/{id}/runs` | A run of the current revision, or of `revision`. An agentic run's input is `{content: string}`; a workflow run's is what its workflow's input schema takes. `file_ids` names [uploaded](#uploads) files, copied into the run's `work/inputs/` before it starts and named in its first message. `labels` (this server's own, `runlabels/1`) is the caller's map of its own strings for the run: at most 16 keys, each 1 to 63 letters, digits, `.`, `_`, `-` or `/` starting with a letter or a digit, each value 1 to 256 characters with no control character; kept as given, served as `labels` on every read of the run (`{}` when none), never read by the server otherwise, so no place for a secret. The agent's runs, newest first; `label` filters them as `GET /runs` does. |
-| `GET /runs` | Every agent's runs, newest first, a page of at most 100; `agent`, `revision` and `status` narrow it, `label=<key>:<value>` (`runlabels/1`, split at the first `:`, once per request) keeps the runs holding that label, `source=<name>` (`runsource/1`, once per request) keeps the runs imported from that source (its name as `imported_from.source` holds it: `claude-code`, `codex`, ...) and `source=live` the runs made here, not imported, `from` and `to` (`runwindow/1`, RFC 3339 date-times with their zone, each once) keep the runs started in [from, to), `model=<provider/model>` (`runmodel/1`, once) the runs that sent at least one request to that model (its exact name as their metrics hold it; a run counts from its first finished turn, as its metrics are written each time a turn ends), and `archived=true` lists only archived ones. `view=light` (`runslight/1`) with `status=working`, and no other filter but `limit` and `cursor`, is for a host that polls which runs still work: `working` holds each run last listed working (`run_id`, `agent_id`, `status`, `state`, `cost.usd`, `cost.cap_usd`, `behind`, and `held` while a runner holds it) and `runs` is empty. It reads the runs' rows and builds no run's view. A run that ended is never in it; one a runner holds may read as it was last listed (`behind: true`), so read the run itself before acting on it, and read a run it leaves out. A failed run's summary carries its `error`, and a waiting run's its `pending`. Without `scope`, here and on an agent's runs, `cursor` and `next_cursor` are the base64url, unpadded, of a decimal offset into the newest-first list (`MjA` reads from row 20); a host that merges this list with runs of its own may compute one from its offset. A page can hold fewer runs than `limit`, or none, while more follow: after a server secret changed, each run's listing is built again (by the server in the background, newest first, or by the first list that meets it), and a page stops starting builds after 5 seconds. So read on from `next_cursor`, never from `limit`, until it is null. |
+| `GET /runs` | Every agent's runs, newest first, a page of at most 100; `agent`, `revision` and `status` narrow it. Both run lists reject `agent_id` and `revision_id` with 400 `bad_request`. Use `agent` and `revision` on `GET /runs`, including with `scope`. On `GET /agents/{id}/runs` the path selects the agent and there is no revision filter. Here `label=<key>:<value>` (`runlabels/1`, split at the first `:`, once per request) keeps the runs holding that label, `source=<name>` (`runsource/1`, once per request) keeps the runs imported from that source (its name as `imported_from.source` holds it: `claude-code`, `codex`, ...) and `source=live` the runs made here, not imported, `from` and `to` (`runwindow/1`, RFC 3339 date-times with their zone, each once) keep the runs started in [from, to), `model=<provider/model>` (`runmodel/1`, once) the runs that sent at least one request to that model (its exact name as their metrics hold it; a run counts from its first finished turn, as its metrics are written each time a turn ends), and `archived=true` lists only archived ones. `view=light` (`runslight/1`) with `status=working`, and no other filter but `limit` and `cursor`, is for a host that polls which runs still work: `working` holds each run last listed working (`run_id`, `agent_id`, `status`, `state`, `cost.usd`, `cost.cap_usd`, `behind`, and `held` while a runner holds it) and `runs` is empty. It reads the runs' rows and builds no run's view. A run that ended is never in it; one a runner holds may read as it was last listed (`behind: true`), so read the run itself before acting on it, and read a run it leaves out. A failed run's summary carries its `error`, and a waiting run's its `pending`. Without `scope`, here and on an agent's runs, `cursor` and `next_cursor` are the base64url, unpadded, of a decimal offset into the newest-first list (`MjA` reads from row 20); a host that merges this list with runs of its own may compute one from its offset. A page can hold fewer runs than `limit`, or none, while more follow: after a server secret changed, each run's listing is built again (by the server in the background, newest first, or by the first list that meets it), and a page stops starting builds after 5 seconds. So read on from `next_cursor`, never from `limit`, until it is null. |
 | `GET /runs/{id}` | The run: its revision, kind, status, state, result, error, `pending` (this server's own, `pending/1`: what a waiting run waits on, by `kind`: `{kind: "question", question, asked_at}` for a question it asked a person (a backend that sets the question a deadline adds `expires_at`; this server sets none); `approval` for a tool call held for a person's approval, with the tool, its arguments and its price; `budget` for a run paused at its cap ([a run paused at its cap](#a-run-paused-at-its-cap)); `{kind: "browser", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner in its browser; or `{kind: "computer", computer: "desktop" \| "phone", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner on its desktop or phone; else null, a stopped turn's included) and cost (`basis` `reported`, `estimate` or `unpriced`, with its model requests' `tokens`: [A run's cost](#a-runs-cost-its-tokens-and-its-basis); $0 before its first model request, a cancelled run's included). |
 | `GET /runs/{id}/timeline` | JSON pages with the change-number cursor (`after`, `next_after`, `reset`, `drop`, `has_more`, `final`, `wait_ms` long poll, and this server's own `limit`, 1 to 500 rows a page, default 500), or server-sent events with `Accept: text/event-stream` (`id` is the cursor, `Last-Event-ID` resumes). Rows sort by `seq`; the usage row (`Cost so far`), the run's running total, is always the last row, and moves to the end when a row comes after it. Beside the rows, `in_flight`: what a live run waits on now, each model request sent and not answered (from its booking's `runner.request`, stamped `at` when it left) and each tool call not returned, from when it was sent; empty once the run is final. A request sent or answered is a change of the page, as a row is. |
 | `POST /runs/{id}/messages` | To an agentic run: `steer` while the agent works, `answer` when it asked the person, `follow_up` after a stop or after it completed: a completed run opens again, the same run on its own session and store, takes a place under `--max-runs` (it waits for one when none is free), and completes again. A failed or cancelled run (but one that failed because it could not have [the computer its start named](#a-run-on-a-computer-that-exists-already)), an archived run and a run of an archived agent are `409 not_continuable` (a run of an agent [being deleted](#deleting-an-agent-another-system-owns), `409 agent_not_runnable`); a workflow run takes none (`501`). The model gets `content`; a host that wraps the person's words in its own text (an earlier report, turn instructions) sends their words alone as `said` (`messagesaid/1`), which the run's [learning](#learning) keeps in place of `content` (at most 4,000 characters, not empty after trimming, else `422 input_invalid` at `said`; `features.messages.said` says a server takes it: true only while every live runner runs a release of 0.1.0-beta.64 or later or a canary of the server's own build, or while none is there, since the runner that ends the run reads it and an earlier one keeps the whole `content`; while such a runner is there, a message with `said` is `503 unavailable`, retryable, nothing written: send it again once every runner has rolled). A host that cannot send `said` (the person's words past 4,000 characters, or not told apart from its own) sends `learn: false` (`messagelearn/1`) instead: the model still gets `content`, and the run's learning keeps nothing of the message, no correction line and no trace; `learn: false` with `said` is `422 input_invalid` `not_allowed` at `learn`; while a runner that does not know `learn` is there (a deploy that rolls the server before its runners: any runner but a release of 0.1.0-beta.70 or later or a canary of the server's own build; a server built from main between releases refuses it until 0.1.0-beta.70), `learn: false` is `503 unavailable`, retryable, nothing written, as that runner would keep the message's content: send it again once every runner has rolled; `features.messages.learn` says a server takes it, by the same rule: false while such a runner is there. A client that answers one question (a form it showed for it) sends that question's `pending.asked_at` as `question_asked_at` (`messagequestion/1`): the message is then that answer or nothing, `412 precondition_failed` with `details.reason` `question_not_pending` once the run waits on another question or none (answered meanwhile, here or in the console), never a steer or a follow-up; it is checked in the message's write turn, so two answers to one question sent to this server at once write one. |
@@ -8247,8 +8312,9 @@ in the background, that names every file the index doesn't (those of an older se
 first; until it ends, a list reads its own files' records and those of the files the pass found unnamed, so after a
 restart on a disk whose files are all named it reads only its own. Later lists use the index. When a run is started with `file_ids`, the server copies each file into the run's folder on its disk, at
 `work/inputs/<path>` (the launch's `archil_disk`, else its agent's, made first when the agent has none), before the run
-is queued, for at most 65 s. The server copies 2 files at a time across all the runs it is starting, because Archil
-resets a connection carrying more large writes at once; 20 files of 10 MiB took 11 to 14 s. A copy that fails or takes
+is queued, for at most 65 s. The server copies at most 3 files at a time across all the runs it is starting, at most 2
+of them over 1 MiB, because Archil resets a connection carrying more large writes at once; so a small file does not wait
+for another run's large ones. 20 files of 10 MiB, copied 2 at a time, took 11 to 14 s. A copy that fails or takes
 longer refuses the start with `424 upstream_failed`; one that took too long says how many files and how much it was. No
 run is made and what was copied is removed. While the copy runs, a cancel of the run's id (one the create named in
 `run_id`) stops it: the create is refused with `409 agent_not_runnable`, and the cancel is `404`, since there is no run.
@@ -9878,9 +9944,10 @@ chance. The timeline line that says so also records the refusal, so the claims a
 the model: a refusal costs no further model request. The turn then goes on from what is written, and the
 call that waited is told that nothing of it was done.
 
-The fourth refused start in a turn ends it. A run that never set a wake on itself fails, `computer_unavailable` in the
-server's words. One that did rests instead: its turn reads as broken off, its wakes stand, and its next wake or message
-opens it. That end is not one of the three wakes in a row that gave no answer. The messages still waiting at it are
+The fourth refused start in a turn ends it. A run that has not worked on a computer before and never set a wake on itself
+fails, `computer_unavailable` in the server's words. Any other rests instead: its turn reads as broken off, with
+`computer_unavailable` in its `pending`, its wakes stand, and its next wake or message opens it, in the same folder. A run
+that has worked before rests as well where its computer's start is refused for good, or its folder can't be reached for it. That end is not one of the three wakes in a row that gave no answer. The messages still waiting at it are
 refused, so none of them starts the tries again. A wake of the run's own that waits then, and a team's message, are told
 with the message or wake that opens the run next, and until then the wake's own row says that the run was not told. Of a
 wake that comes by the clock only the newest message is kept, besides one that tells of other wakes too. A message is

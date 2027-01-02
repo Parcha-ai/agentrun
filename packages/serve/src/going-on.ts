@@ -1,7 +1,7 @@
 // When a turn that broke off by itself may be opened again by the run's own wake, read from the run's journal alone.
 import { refusalOf } from "./key-refusals.js";
 import { IDLE_PAUSED_WORDS } from "./idle-pause.js";
-import { type EndData, KINDS, toolCalls } from "./runner/journal-kinds.js";
+import { type EndData, HOLD_TURN, KINDS, toolCalls } from "./runner/journal-kinds.js";
 import { HOST_PHASE, isUserEntry, originMatcher } from "./timeline/index.js";
 import type { EntryLike } from "./timeline/timeline.js";
 import { TEAM_TOOL } from "./team.js";
@@ -38,27 +38,56 @@ export const everWoke = (entries: readonly Row[]): boolean => [...toolCalls(entr
  *  (team-workers.ts teamWake). */
 export const everLed = (entries: readonly Row[]): boolean => [...toolCalls(entries, TEAM_TOOL).args.values()].some((args) => isObject(args) && args.action === "start");
 
+/** Whether an earlier turn of the run ended after it had a computer, so that its folder holds what that turn left. */
+export function workedBefore(entries: readonly Row[]): boolean {
+  const made = entries.findIndex(({ kind }) => kind === KINDS.computerMade);
+  return made >= 0 && entries.slice(made + 1).some(({ kind }) => kind === KINDS.end);
+}
+
 /** A provider's words that a budget, a credit or a quota is used up, whatever status they come with. */
 const USED_UP = /\b(?:budget|credits?|quota|billing|insufficient[_ ](?:funds|balance|quota)|spend(?:ing)? limit|usage limit)\b/i;
 /** Never "connection refused": the network's words. */
 const REFUSED = /\b(?:refusal|(?<!connection )refused|safety|content[_ ]?(?:filter|policy)|usage polic|flagged|invalid_prompt|moderat)/i;
 
-/** Whether the run's newest idle pause says that its own wakes may open it (`takesWakes`), and nothing was asked since. */
-export function pauseTakesWakes(entries: readonly Row[]): boolean {
-  const at = entries.findLastIndex(({ kind, data }) => kind === HOST_PHASE && (data as { summary?: unknown }).summary === IDLE_PAUSED_WORDS);
-  return at >= 0 && (entries[at]!.data as { takesWakes?: unknown }).takesWakes === true && !entries.slice(at + 1).some(startsTurn);
+/** Whether the run's newest rest, its idle pause or its hold for its clients, says that its own wakes may open it
+ *  (`takesWakes`), nothing was asked since and nobody stopped the run. A hold with no word on it is passed over: an older
+ *  runner writes none. */
+export function restTakesWakes(entries: readonly Row[]): boolean {
+  const at = entries.findLastIndex(({ kind, data }) => (kind === HOLD_TURN && (data as { takesWakes?: unknown }).takesWakes !== undefined) || (kind === HOST_PHASE && (data as { summary?: unknown }).summary === IDLE_PAUSED_WORDS));
+  return at >= 0 && (entries[at]!.data as { takesWakes?: unknown } | undefined)?.takesWakes === true
+    && !entries.slice(at + 1).some((entry) => startsTurn(entry) || (entry.kind === KINDS.end && (entry.data as unknown as EndData).state === "stopped"));
 }
 
 /** How often in a row the run's own wakes may open it again with no answer. */
 const OPENED_IN_VAIN_MAX = 3;
 /** The summary of the end after those, `summary` the turn's own. */
 export const wokenInVain = (summary: string): string => `${summary.replace(/\.$/, "")}. It woke three times and gave no answer, so it waits for you.`;
-/** Whether a wake may open the run after one more turn that broke off: not once OPENED_IN_VAIN_MAX did in a row, since the
- *  person's newest word or the last turn that ended well. One that was refused its computer is none of those. */
-export function mayOpenAgain(entries: readonly Row[]): boolean {
+/** Count only since the person's newest word or the last turn that ended well. */
+function sinceAnswer(entries: readonly Row[]): readonly Row[] {
   const well = entries.findLastIndex(({ kind, data }) => (kind === KINDS.turnEnd && (data as { status?: unknown }).status === "completed") || (kind === KINDS.end && (data as unknown as EndData).state === "ended"));
-  const from = Math.max(well, lastPersonsWord(entries));
-  return entries.slice(from + 1).filter(({ kind, data }) => kind === KINDS.end && (data as unknown as EndData).brokeOff === true && (data as unknown as EndData).noComputer !== true).length < OPENED_IN_VAIN_MAX;
+  return entries.slice(Math.max(well, lastPersonsWord(entries)) + 1);
+}
+
+/** A second adjacent loss waits for a person even when a worker or a trigger wrote in between. */
+function wakeLimit(entries: readonly Row[], lost: boolean) {
+  const ends = sinceAnswer(entries).filter(entry => entry.kind === KINDS.end).map(entry => entry.data as EndData);
+  if (lost && ends.at(-1)?.runnerLost) return "lost";
+  if (ends.filter(end => end.brokeOff === true && end.noComputer !== true).length >= OPENED_IN_VAIN_MAX) return "unanswered";
+  return undefined;
+}
+
+export function mayOpenAgain(entries: readonly Row[], lost = false): boolean {
+  return wakeLimit(entries, lost) === undefined;
+}
+
+/** Whether the run's own wakes may open this end, and why they may not. */
+export function leftToWakes(end: EndData, entries: readonly Row[]): EndData {
+  if (!everWoke(entries) && !everLed(entries)) return end;
+  switch (wakeLimit(entries, end.runnerLost === true)) {
+    case "lost": return { ...end, summary: `${end.summary} Two turns in a row lost their runners, so the run will wait for your message before it wakes again.` };
+    case "unanswered": return { ...end, summary: wokenInVain(end.summary ?? "") };
+    default: return { ...end, brokeOff: true };
+  }
 }
 
 /** Whether a run goes on after a turn that failed so. THE LIST, and nothing else: the model gave no answer, its service did

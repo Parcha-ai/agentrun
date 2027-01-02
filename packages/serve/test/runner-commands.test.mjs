@@ -29,7 +29,7 @@ test("a steer and then a stop reach the running loop in order, and each row's ta
 
   const steer = await sendCommand(server, "run-1", { kind: "steer", body: { text: "check the totals" } });
   const received = await until(() => loop.received.find((command) => command.id === steer.id), "the steer reaches the loop");
-  assert.deepEqual(received.body, { text: "check the totals" });
+  assert.equal(received.body.text, "check the totals");
   const taken = await until(async () => (await commandRow(server, "run-1", steer.id)).takenAt !== null && commandRow(server, "run-1", steer.id), "the steer's taken_at");
   assert.equal(taken.refused, null);
 

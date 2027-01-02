@@ -137,6 +137,11 @@ export const WAKE_UNHEARD = "Nothing was heard of its pull request by then.";
 /** Why a wake doesn't come whose trigger went off with its agent's archive (`disabled.reason` AGENT_ARCHIVED). */
 export const WAKE_AGENT_ARCHIVED = "Its agent was archived, so this wake was turned off.";
 export const AGENT_ARCHIVED = "agent_archived";
+/** Why a wake doesn't come that something outside the workspace would bring to a run that has its whole disk, as the run
+ *  says it (`wake_missed`) and its trigger keeps it. */
+export const WAKE_OUTSIDE = "This run has the whole workspace's disk, so nothing from outside wakes it: only a time of the clock or news of its workers does. This wake is off.";
+/** The same, said in the message of a wake that does go, where both came due. */
+export const WAKE_OUTSIDE_TOO = "A wake on something from outside came due too, and it is not told here: this run has the whole workspace's disk, so only a time of the clock or news of its workers wakes it. That wake is off.";
 /** Why a wake that the run did not set (Wake.goal) doesn't come. */
 export const WAKE_NOT_ITS_OWN = "An earlier version of the server set this wake, not the run: it opens nothing.";
 /** Why a wake doesn't come that had only waits of the run's workers to tell, each settled by their person since. */

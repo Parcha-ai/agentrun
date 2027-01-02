@@ -20,7 +20,7 @@ import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { ConversationId, ToolExecutionResult } from "@earendil-works/pi-durable";
+import type { ConversationId, StorageWrite, ToolExecutionResult } from "@earendil-works/pi-durable";
 import { copyEnv, encode, OPENROUTER_OWN_PAIR, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
 import { openRouterDataChildEnv, openRouterOwnDigests } from "../openrouter-data.js";
 import { commandGrantsAllowed, forRun } from "./run-env.js";
@@ -71,6 +71,8 @@ import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
 import { type PaidBooking, withinCarried, paidCallId, paidLedger } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
 import { absorbedProviders } from "../absorbed.js";
+import { isFenced } from "./store-port.js";
+import { ClaimLost } from "./runner.js";
 import { journalEntries } from "./journal-reader.js";
 import { besideHostSpend } from "./metrics.js";
 import { rateOfLimits } from "../run-limits.js";
@@ -898,7 +900,8 @@ export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Pro
  *  learning end reads them whole to refuse a secret in them); what a stage writes beside them (the run's row, its
  *  summary, the rows a person is shown) is cut by the runner's redactor, which holds the server's secrets the process's
  *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. */
-export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap, beforeFinal?: () => Promise<unknown>) {
+export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap,
+  beforeFinal?: () => Promise<unknown>, refusedTurn?: (conversation: number, data: unknown) => Promise<void>) {
   let staged: unknown;
   /** A final run patch is staged: the commit that lands it clears the run's runner and moves its epoch (run-patch.ts),
    *  after which no write of this claim lands. As the store keeps a stage, one naming a run patch or rows replaces it. */
@@ -908,6 +911,12 @@ export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Hel
   return async (method: string, args: unknown[]): Promise<unknown> => {
     switch (method) {
       case "commit": {
+        // A stage-only commit carries no entry batches.
+        const batches = Array.isArray(args[0]) ? args[0] as StorageWrite[][] : [];
+        for (const batch of batches) {
+          if (batch.some(write => write.type === "entry" && write.value.kind === "runner.modelReport"))
+            throw new ClaimRefused("Only the runner can apply a model report.");
+        }
         await staging;
         if (staged !== undefined) {
           const error = staged;
@@ -918,8 +927,20 @@ export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Hel
         // commit while the final patch waits flushes, a no-op once nothing is pending.
         if (ending) await beforeFinal?.();
         const seqs: [number, unknown][] = [];
-        const result = await journal.commit(args[0] as never, (index, seq) => void seqs.push([index, seq]), BACKGROUND_CONTEXT);
-        return { result: dataOnly(result), seqs };
+        try {
+          const result = await journal.commit(args[0] as never, (index, seq) => void seqs.push([index, seq]), BACKGROUND_CONTEXT);
+          return { result: dataOnly(result), seqs };
+        } catch (error) {
+          // The child's in-memory handoff dies with it. Keep the refused booking here, before answering
+          // its commit. The child gets no report port and cannot name a run, epoch or session key.
+          if (refusedTurn && (isFenced(error) || error instanceof ClaimLost)) {
+            for (const batch of batches) for (const write of batch) {
+              if (write.type === "entry" && write.value.kind === "runner.turn")
+                await refusedTurn(Number(write.value.conversationId), write.value.data);
+            }
+          }
+          throw error;
+        }
       }
       case "stage": {
         // Cut by the runner's redactor and the run's carried cut both, off the event loop when it is large; the fenced
@@ -1992,7 +2013,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
           // The runner's own read of its close: the signal above is the run's process's, its reason words by now.
           close: runnerCloseOf(reads.signal, reads.claimGone),
-          ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit(), ...archilMount(made) } : {}),
+          ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit(), ...archilMount(made), ...(made.serverFiles ? { packDisk: made.disk } : {}) } : {}),
           ...(typeof ask.onImageWait === "function" ? { onImageWait: ask.onImageWait } : {}),
           ...(typeof ask.onStarting === "function" ? { onStarting: ask.onStarting } : {}),
           ...(typeof ask.onConnected === "function" ? { onConnected: ask.onConnected } : {}),
@@ -3122,10 +3143,18 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
           pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
-          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, async () => {
-            await heldSide.syncProject();
-            return endWaits.forCommit();
-          }));
+          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages,
+            async () => {
+              await heldSide.syncProject();
+              return endWaits.forCommit();
+            }, async (conversation, data) => {
+              try {
+                await deps.store.modelReports?.refusedTurn?.(claim, conversation, data);
+              } catch {
+                // A store outage must not replace the original fence error.
+                log(`model_report_write_failed run=${claim.runId}`);
+              }
+            }));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {
@@ -3162,12 +3191,16 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.take?.(Number(args[0]));
               case "stillHolds":
                 return (await loopDeps.stillHolds?.()) === true;
+              case "drainModelReports":
+                return loopDeps.drainModelReports?.();
               case "ledgerSettled":
                 // The run's end, before it reads its late stop (LoopDeps.ledgerSettled): this claim's ledger writes, waited
                 // for up to the release's margin, which its end commit's wait then shares (endLedgerWaits). Both on the
                 // monotonic clock, so a step of the wall clock between them neither cuts the commit's wait short nor hands
                 // it a second margin.
                 return void (await endWaits.settled());
+              case "escaped":
+                return void loopDeps.turnEscaped?.();
               case "clients":
                 heldByClients = args[0] === true;
                 return void loopDeps.heldForClients?.(handable());

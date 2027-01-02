@@ -8,6 +8,7 @@ import { test } from "node:test";
 
 process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
 const { serve } = await import("./support.mjs");
+const { launchBody } = await import("../dist/run-launch.js");
 
 const SCOPED = randomBytes(24).toString("hex");
 const W1 = "org:acme.one_1";
@@ -34,7 +35,7 @@ test("a pane start for an agent with a live pane joins it only for a caller who 
   const agentId = made.body.agent_id;
   const current = await server.store.agents.get(agentId);
   // The agent's live pane, as a pane start made it (Runs.create `pane`, its launch naming the CLI).
-  await server.store.runs.create({ id: "pane-live-1", agentId, revisionId: current.currentRevision, pane: true }, { body: { pane: "codex" } });
+  await server.store.runs.create({ id: "pane-live-1", agentId, revisionId: current.currentRevision, pane: true }, { body: launchBody({ input: {}, title: "Codex session", place: { mode: "runner" }, pane: "codex" }) });
   const start = { input: { content: "Codex session" }, pane: "codex", max_cost_usd: 0.01 };
 
   // Its own workspace joins it: the route reaches the join, and the join answers the live pane.

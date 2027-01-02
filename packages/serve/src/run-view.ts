@@ -9,10 +9,10 @@
 import { withoutPersonDay } from "./person-day.js";
 import { LIVE_TOOL } from "./device-kinds/index.js";
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, roundEnd, sameRound, scrubUrls, unlandedOf } from "./timeline/index.js";
+import { type EntryLike, type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, roundEnd, sameRound, scrubUrls, unlandedOf } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
-import { coveringRaise, overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
+import { coveringRaise, overCapFigures, raiseFigure } from "@parcha/agentrun-kernel/kernel/cap";
 import type { Turns } from "./turns.js";
 import type { RunLimits } from "./run-limits.js";
 import type { HostLoginProvider } from "./model-access.js";
@@ -26,16 +26,19 @@ import { builtinHarness } from "./harness-table.js";
 import { cutStrings, redacted, withoutLoopback } from "./key-refusal.js";
 import { pointerHash, type signInReads } from "./sign-ins-store.js";
 import { MIN_SECRET } from "./redact/secrets.js";
-import { costWordsOf, type CostWords, usageParts } from "./runner/metrics.js";
-import type { CostParts } from "@parcha/agentrun-kernel";
+import { bookedCapSpend, costWordsOf, type CostWords, usageParts } from "./runner/metrics.js";
+import type { CostParts, RateOf } from "@parcha/agentrun-kernel";
 
 /** The sign-in read surface a run's served view needs: a run's handed-pointer cut reads only `peek` (the agent's saved
  *  pointer) and `forgotten` (its tombstoned ones), over the store (sign-ins-store.ts signInReads). */
 export type SignInReader = ReturnType<typeof signInReads>;
-import { KINDS, type ChildData } from "./runner/journal-kinds.js";
+import { startsTurn } from "./going-on.js";
+import { isUsagePause } from "./runner/loop/turn-messages.js";
+import { HOLD_TURN, KINDS, type ChildData } from "./runner/journal-kinds.js";
 import { ENDED_WHILE_WAITING, STOPPED_WHILE_WAITING } from "./refusal-words.js";
 import { micro } from "./micro.js";
 import type { PausedFor } from "./host-pause.js";
+import type { ComputerUnavailable } from "./run-failure.js";
 
 export { windDownOf } from "./end-evidence.js";
 
@@ -67,17 +70,42 @@ export function paidCallsRefusedOf(entries: readonly { readonly kind?: string; r
 /** A final copy of the run's folder that did not land (FOLDER_SYNC_FAILED), as the run's view serves it. */
 export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | "failed"; readonly message: string; readonly at: string | null; readonly left_out?: number };
 
-/** The newest final copy of the run's folder that did not land (FOLDER_SYNC_FAILED root entries), why and in the words
+/** The newest turn with a failed copy still outstanding, preferring a lost mount within that turn, in the words
  *  its root says; undefined when every one landed. A later copy that lands takes none back, since the computer that held
  *  the rest is gone, but for one: the same computer, kept at its runner's stop, taken back and saved whole (unlandedOf).
  *  An entry in the end-of-run turn's range counts too: that range runs to the run's end, where the last copy is made, and
  *  the folder is the run's. A copy is made before that turn too, so a run read as ended while it looks back names one that
  *  failed (final-sync.ts registerComputerRelease). `at`: when, so a host whose follow-up reopened the run can tell this turn's from an earlier one's; null on a note written before
  *  notes said it. `left_out`: how many entries that copy left out, where it saved every other one. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
-export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): FolderSyncFailed | undefined {
-  const data = unlandedOf(entries).at(-1) as { code?: unknown; timed_out?: unknown; words?: unknown; at?: unknown; left_out?: unknown } | undefined;
+export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown; readonly conversationId?: number }[]): FolderSyncFailed | undefined {
+  const standing = unlandedOf(entries);
+  let data = standing.at(-1);
+  const loss = standing.findLast(note => note.code === "mount_lost");
+  if (loss && loss !== data) {
+    // The next input after an end, hold, question, cap stop or usage pause starts
+    // a new turn. A release may record the loss after that stop, so track it
+    // from before the loss too. The job's look back stays in the same turn.
+    const at = entries.findLastIndex(entry => entry.data === loss);
+    let ended = false;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      if (entry.data === data) {
+        data = loss;
+        break;
+      }
+      if (entry.conversationId !== entries[at]?.conversationId || !entry.kind) continue;
+      const { kind } = entry;
+      const question = kind === KINDS.personAsked && (entry.data as { answered?: boolean } | undefined)?.answered !== true;
+      if (kind === KINDS.jobEnd) ended = false;
+      else if (kind === KINDS.end || kind === HOLD_TURN || question || kind === KINDS.budget || isUsagePause({ kind, data: entry.data })) ended = true;
+      else if (ended && (kind === KINDS.turnStart || startsTurn({ kind, data: entry.data }))) {
+        if (i > at) break;
+        ended = false;
+      }
+    }
+  }
   if (typeof data?.words !== "string") return undefined;
-  return { reason: data.code === "timeout" && data.timed_out !== false ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null, ...(typeof data.left_out === "number" ? { left_out: data.left_out } : {}) };
+  return { reason: data.code === "timeout" && data.timed_out !== false ? "timeout" : data.code === "gone" || data.code === "mount_lost" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null, ...(typeof data.left_out === "number" ? { left_out: data.left_out } : {}) };
 }
 
 /** The run's newest usage row, which carries its cost. */
@@ -444,15 +472,38 @@ export const activePauseOf = (entries: readonly JournalEntry[]): string | undefi
  *  name the same message, and the runner's re-claim never sends it twice. */
 export const raiseFollowUpId = (pause: string): string => `agentrun:raise:${pause}`;
 
+/** Only a cut in the pause's spend, lowered after the pause, changes its figures. Compare
+ *  those bookings at the cap's rates, leaving other spend and outstanding holds alone. */
+function releasedAtPause(entries: readonly EntryLike[], pause: number, rates?: () => RateOf | undefined): number {
+  const key = (e: EntryLike) => e.conversationId + ":" + (e.data as { turn: number }).turn;
+  const cuts = new Map<string, number>();
+  for (const e of entries) {
+    if (e.kind !== "runner.modelReport" || Number(e.id) <= pause) continue;
+    const bound = (e.data as { cutUsd?: number })?.cutUsd;
+    if (bound !== undefined) cuts.set(key(e), bound);
+  }
+  if (!cuts.size) return 0;
+  const turns = entries.filter(e => e.kind === "runner.turn" && Number(e.id) < pause && cuts.has(key(e)));
+  const lowered = new Set(turns.map(key));
+  const requests = entries.filter(e => e.kind === "runner.request" && lowered.has(key(e)));
+  const before = turns.map(e => ({ ...e, data: { turn: (e.data as { turn: number }).turn, usd: null,
+    cut: true, bookedUsd: cuts.get(key(e)), rule: "cut", atMost: true } }));
+  const rate = rates?.();
+  const was = bookedCapSpend([...requests, ...before], rate);
+  const now = bookedCapSpend([...requests, ...turns], rate);
+  return was === null || now === null ? 0 : Math.max(0, was - now);
+}
+
 /** The budget card a run parked at its cap shows (pending, kind budget), from its agentrun.budget entry, the same way the
  *  file-backed view built it from the run's pause mark (runs.ts workflowBudgetPending): its cap (the run's launch cap, else
  *  the park's), what it had spent, what it held for steps still running and the least the refused step needs, the raise
  *  offered (recomputed from those by the view's one formula, the holds counted with the spend so it covers them), and the
  *  cap's words at the run's last meaningful row. Undefined when no park is active. */
-export function budgetOf(entries: readonly JournalEntry[], run: Pick<RunView, "meta" | "rows" | "updatedAt">): Pending | undefined {
-  const mark = activeBudget(entries);
-  if (!mark) return undefined;
-  const p = mark.pending;
+export function budgetOf(entries: readonly JournalEntry[], run: Pick<RunView, "meta" | "rows" | "updatedAt">, rates?: () => RateOf | undefined): Pending | undefined {
+  const park = activePark(entries);
+  if (!park) return undefined;
+  const { mark } = park;
+  const p = { ...mark.pending };
   // A pause at a turn's figure says the turn's own figures, as its park recorded them: no raise of the cap is computed
   // from them.
   if (p.limit === "turn") {
@@ -461,6 +512,14 @@ export function budgetOf(entries: readonly JournalEntry[], run: Pick<RunView, "m
   }
   const cap = run.meta.max_cost_usd ?? p.cap_usd;
   const held = p.held_usd ?? 0;
+  const released = releasedAtPause(entries as readonly EntryLike[], Number(park.id), rates);
+  if (released > 0 && p.spent_usd !== undefined && p.needs_usd !== undefined) {
+    const total = p.spent_usd + held + p.needs_usd;
+    p.spent_usd = Math.max(0, p.spent_usd - released);
+    // A separate allowance or key can set its own floor. Only recompute a floor set by this cap.
+    if (!p.allowance && p.least_cap_usd === raiseFigure(cap, total))
+      p.least_cap_usd = raiseFigure(cap, p.spent_usd + held + p.needs_usd);
+  }
   const ceiling = p.ceiling ?? Infinity;
   const offer = p.limit !== "guard" && cap < ceiling && (p.least_cap_usd ?? 0) <= ceiling;
   // A park under a ceiling for the cap that sends a cut request whole (whole_ask) offers at least that cap: a raise below
@@ -495,6 +554,8 @@ export type RunViewMeta = {
   /** Its turn broke off by itself (EndData.byItself), and nobody has stopped the run since. Its host's stop leaves it on
    *  a run no wake of its own may open. */
   broke_off?: true;
+  /** With `broke_off`: that turn's computer could not be started (EndData.noComputer). */
+  no_computer?: true;
   /** Its host paused it, for this (host-pause.ts), and nobody has stopped it since. */
   paused_for?: PausedFor;
 };
@@ -678,7 +739,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user" | "turn" | "run"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; work_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true; at_computer?: true; at?: string; broke_off?: true; pause?: PausedFor; question?: string; asked_at?: string; questions?: Question[]; question_count?: number } | { kind: "model_key_spent"; said: string; at: string } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user" | "turn" | "run"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; work_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true; at_computer?: true; at?: string; broke_off?: true; computer_unavailable?: ComputerUnavailable; pause?: PausedFor; question?: string; asked_at?: string; questions?: Question[]; question_count?: number } | { kind: "model_key_spent"; said: string; at: string } | null;
 export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
   const last = meaningful(rows, ofChild);
   if (last?.kind !== "waiting") return null;

@@ -10,7 +10,7 @@ import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 
 const { createLister } = await import("../dist/run-listing.js");
 const { runListRoutes } = await import("../dist/routes/run-list.js");
-const { builtOfNow, listingOverStore } = await import("../dist/store-view.js");
+const { builtOfNow, listingOverStore, pageCut } = await import("../dist/store-view.js");
 
 const ORIGIN = "http://127.0.0.1:7340";
 const KEY = ["Zq8V", "bN3x", "LmT6", "pR2w", "Yk9H", "sD4f"].join("");
@@ -47,7 +47,7 @@ async function world(t, { count = 3, title = "say hello", build = true } = {}) {
     const reads = await store.runs.listings(of);
     return of.filter((id) => {
       const read = reads.find((one) => one.id === id);
-      return read.listing !== null && !read.behind && builtOfNow(read.listing, deps.serverSecrets(), passing);
+      return read.listing !== null && !read.behind && builtOfNow(read.listing, pageCut(deps.serverSecrets(), passing));
     });
   };
   return { store, clock, ids, lasting, passing, deps, current };

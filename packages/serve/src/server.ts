@@ -23,7 +23,7 @@ import { maintainObservations, Observations } from './observation/observer.js';
 import { observationHttp } from './observation/http.js';
 import { LIVE_ROUTES, ROUTES, takesBytes } from "./http-routes.js";
 export { ROUTES, takesBytes, type Route } from "./http-routes.js";
-import { send } from "./http-reply.js";
+import { abortOnClose, send } from "./http-reply.js";
 import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, servedLearningModel, serverLearningModelOf, type ServerLearningModel } from "./learning-model.js";
@@ -92,7 +92,7 @@ import { harnessSubagents, serverSubagents, subagentsCapability, subagentsIssues
 import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses, SERVE_HARNESSES_ENV } from "./harness-allow.js";
 import { readsRemedies, withoutRemedies, withoutServerNames } from "./capability-words.js";
 import { type Lookup, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
-import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, factsOf, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
+import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, factsOf, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, runsOwnPrograms, tableIds } from "./harness-table.js";
 import { claudeCliOf, cleanInstallLinks, HARNESS_INSTALLS, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, type Health, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
 import { readAheadFallbacks } from "./read-ahead.js";
@@ -126,7 +126,7 @@ import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { networkPolicy, savedNetwork } from "./computer-network.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
-import { egressOpenHere, RUN_EGRESS_OPEN, runEgressIssues } from "./run-egress.js";
+import { egressOpenHere, noNetworkRefusal, RUN_EGRESS_OPEN, runEgressIssues } from "./run-egress.js";
 import { extendKept, keptEnd, keptList, requestEnd, startKeepPass, teardownKeeps } from "./workspace/keep-computer.js";
 import { computerDepsFrom, dockerLimitsOf, listedImagesOf } from "./workspace/computer-deps.js";
 import { Owner } from "./owner.js";
@@ -172,7 +172,7 @@ import { heldAccess } from "./runner/login-egress.js";
 import { earlierRuns } from "./earlier-run.js";
 import { earlierFolderKey, folderGoingKey } from "./workspace/earlier-folder-row.js";
 import { refuseCopied, runCopies } from "./workspace/run-copies.js";
-import { existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, turnCostKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
+import { commandSecondsKnown, existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, turnCostKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun, turnCostOf } from "./runs-over-store.js";
 import { hostCapIssues, hostCapOf } from "./host-cap.js";
@@ -200,7 +200,7 @@ import { servedRunChanges } from "./run-changes.js";
 import { servedRunTrace } from "./run-trace.js";
 import { startUsageCoverage, type UsageAdapters } from "./usage-coverage.js";
 import { keptRunUsage, purgedRunUsage, servedLiveUsage, servedRunUsage } from "./run-usage.js";
-import { KeptAnswers } from "./kept-answers.js";
+import { type Asker, KeptAnswers } from "./kept-answers.js";
 import { createIdempotency, type Kept, replayed } from "./idempotency.js";
 import { learningViews } from "./run-learning-served.js";
 import { cutHeldOver, heldValuesOver } from "./message-guards.js";
@@ -329,6 +329,7 @@ import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
 import { checkWorkflowPackage, choiceUnrunnable, type Package, packageModel, packageTiers, readPackages, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps } from "./templates.js";
 import { templatePreparation } from "./template-prepare.js";
+import { namedShell } from "./default-sandbox.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps } from "./template-import.js";
 import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
@@ -1123,7 +1124,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       archive: { agents: true, runs: true, list_param: "archived", routes: ["POST /agents/{id}/archive", "POST /agents/{id}/unarchive", "POST /runs/{id}/archive", "POST /runs/{id}/unarchive"] },
       home: { export: false, import: false, check: false },
       runs: { stop: true, cancel: true, kill: false, list: true, kinds: ["agentic", "workflow"], pause_workflow_runs: true, graph: true, recordings: true },
-      messages: { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true, expect_mode: true, files: true, revision: true, time_zone: true, turn_cost: true, ...(switched.apiOnly ? { durable_steer: true, durable_follow_up: true, durable_after_message: true } : {}) },
+      messages: { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true, expect_mode: true, files: true, revision: true, time_zone: true, turn_cost: true, turn_cost_kept: true, ...(switched.apiOnly ? { durable_steer: true, durable_follow_up: true, durable_after_message: true } : {}) },
       timeline: { long_poll: true, sse: true, live_rows: true, live_workflow_rows: false },
       /** `content`: a ready upload's bytes are read at GET /v2/files/{file_id}/content with a server token (file-content.ts). */
       files: { upload: true, read: true, range: true, during_run: true, content: true },
@@ -1191,6 +1192,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
+      lost_turns: true,
+      /** Whether a start with `one_file_system: "workspace"` can be given the workspace's whole disk here: no computer
+       *  mounts the disk itself yet. */
+      whole_disk: false,
       /** A run started in a workspace (the workspace header, taken on an API-only server alone) whose `archil_disk` is that workspace's own disk learns as a
        *  run on its agent's disk does (launchDiskOf), so a host names that disk only on a server that says so. */
       workspace_disk_learns: switched.apiOnly === true,
@@ -1200,6 +1205,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  capabilities route answers it (egressOpenHere); false here, where no server's options are read. A runner from before
        *  it ignores the field and holds the run to the list, which reaches less. */
       egress_open: false as boolean,
+      /** A run's `egress: "none"` is taken (runegressnone/1, run-egress.ts): its computer has no network, or it is refused. */
+      egress_none: true as boolean,
       /** Whether a listed server token's run can work on a computer that exists already here (RunCreate `computer`,
        *  existingcomputer/1): the operator lists a token for it, the launch hook has a host to ask for one that does not
        *  run, a provider's key opens one, and every runner knows the field. The capabilities route answers it; false here,
@@ -1208,10 +1215,15 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `files_from_run` from a server token (filesfromrun/1): the run
        *  starts with the whole folder of an earlier one. The capabilities route answers it: every runner knows the field. */
       files_from_run: false as boolean,
+      command_seconds: false as boolean,
       /** The run read says `not_exportable` `files_incomplete` where the run does not have the files it was started with. */
       run_files_incomplete: true,
+      /** POST /templates/{template}/apply, its dry run too, takes `default_sandbox` from a server token (default-sandbox.ts). */
+      default_sandbox: true,
       /** The run read says while the run's turn waits for a computer its provider refused (`computer_wait`). */
       computer_wait: true,
+      /** A run that has already worked rests where its computer could not be started (`pending` `computer_unavailable`). */
+      computer_rest: true,
       run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
@@ -2856,6 +2868,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     subagentsOffered: (harness) => harnessSubagents(env, harness, factsOf(env, harness)),
     oneFileSystem: {
       ...(oneFileSystemOn(env) ? { gives: "agent" as const } : {}),
+      triggers: (agentId) => store.triggers.list(agentId),
       // Not where each run has a uid of its own and its folder is on this machine: the agent's folder is no slot's to
       // write. Nor where the folder may still hold the copies of a project it was synced with: only one that is not there does not.
       takes: async (agentId) => !(isolation === "uid" && !(await loadArchilSettings(store, env))) && (await lstat(sourceSnapshotsFolder(data, agentId)).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT")),
@@ -2868,6 +2881,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A start while every runner here refused to claim is refused in their words (runner/presence.ts).
     runnersRefused: refusedNow,
     harnessBehind: (harness: string) => harnessBehind(store.runners, harness),
+    // A start with egress "none" (run-egress.ts): what its run would use, by the registry and the shell's place as a claim
+    // reads them. The claim asks the same again.
+    noNetworkRefusal: async (setting, harness) => {
+      const provider = setting.kind === "none" ? undefined : setting.provider;
+      const registry = provider === undefined ? claimRegistry() : withPaired(claimRegistry(), await pairedRows(provider));
+      return noNetworkRefusal({ harness, ownPrograms: runsOwnPrograms(env, harness), setting, entry: registry.PROVIDERS.find((one) => one.id === provider), shell: await shellOf(setting) });
+    },
     refuseSharedUser: (harness: string) => refuseHarnessSharingUser(store.runners, store.settings, harness),
     // A start with its own denies while a runner that would read its launch without them is there (runner/presence.ts).
     refuseRunToolDenies: () => refuseRunToolDeniesWhileEarlierRunner(store.runners),
@@ -3043,7 +3063,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
     env,
     runFacts: (_store, runId) => factsOverStore(store, runId, viewDepsFor(ownOriginOf())),
-    withheld: (_store, runId) => withheldOverStore(store, runId, viewDepsFor(ownOriginOf())),
+    withheld: (_store, runId, seen) => withheldOverStore(store, runId, viewDepsFor(ownOriginOf()), seen),
     cutValues: (_store, runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
     context: ctx,
     sealKey,
@@ -3699,18 +3719,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
     forgetRun: async (agentId: string, runId: string, alone: boolean, copiesToo = true) => {
       await keepPlace(store, runId);
-      // From here on its folder may be there in part: no start takes its files and no import copies them (earlier-run.ts
-      // folderGone). The copies are read after the mark (workspace/run-copies.ts).
-      const begun = copiesToo || await store.settings.get(folderGoingKey(runId)) !== undefined;
-      await store.settings.put(folderGoingKey(runId), true);
-      // Copied since the delete looked, or being copied now: its folder and its copies stay.
-      if (!copiesToo) await refuseCopied(store.settings, [runId]).catch(async (error: unknown) => {
-        if (!begun) await store.settings.remove(folderGoingKey(runId));
-        throw error;
-      });
       const again = alone ? RUN_AGAIN : AGAIN;
       let copies: Awaited<ReturnType<typeof runCopies>> = [];
-      await notYetWith(async () => { copies = await runCopies(store.settings, runId); }, undefined, again);
+      await notYetWith(async () => { copies = await runCopies(store.settings, runId, copiesToo); }, undefined, again);
       await requestEnd(store.settings, runId, "deleted");
       // Its own folder on a disk its launch named (the caller's disk, which stays): read from its launch record, which goes
       // with the run's rows after this, so a failure or a stop here leaves the record that names the disk for the next
@@ -4266,7 +4277,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     needAgent, triggersOf: (id) => store.triggers.list(id), agentWorkspace: (id) => store.agents.workspace(id),
     loginNow, refuseHarness, packageHarness, hasKey: (name) => Boolean(secret(name, storedKeys)),
     savedSources: (workspace) => [...metaSeen(workspace)].map(([name, meta]) => ({ name, ...meta.source })),
-    shellHere,
+    shellHere, runnerShellNow, revisionsOf: (id) => store.agents.revisions(id),
+    shellNamed: (provider, where) => namedShell(provider, { providers: claimRegistry().PROVIDERS, ready: (computer) => computerReady(computer, { reading: true, ...where }), givesShell: async (computer) => (await shellOf(computer)) === "computer", tools: [...shellTools("computer")] }),
     checkChoice: (choice) => choiceUnrunnable(env, choice, offers.find((offer) => offer.id === choice.harness)),
     pickModel: (model, harness) => packageModel(env, model, harness),
     pickTiers: (model, harness, own) => packageTiers(env, model, harness, own),
@@ -4416,6 +4428,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (isObject(body.labels) && typeof body.project_id === "string" && body.labels.project_id !== undefined && body.labels.project_id !== body.project_id) {
       issues.push({ field: "labels.project_id", reason: "not_allowed", message: "labels.project_id must match project_id when both are sent." });
     }
+    if (body.command_seconds !== undefined && !(typeof body.command_seconds === "number" && Number.isInteger(body.command_seconds) && body.command_seconds >= 60 && body.command_seconds <= 3600)) {
+      issues.push({ field: "command_seconds", reason: "wrong_type", message: "command_seconds must be a whole number from 60 to 3600." });
+    }
     if (body.files_from_run !== undefined && !(typeof body.files_from_run === "string" && ID.test(body.files_from_run))) issues.push({ field: "files_from_run", reason: "wrong_type", message: "files_from_run is the id of an earlier run of this agent." });
     if (body.archil_disk !== undefined) {
       const disk = body.archil_disk;
@@ -4426,6 +4441,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (!isObject(body.input)) issues.push({ field: "input", reason: body.input === undefined ? "missing" : "wrong_type", message: "input is an object" });
     if (body.revision !== undefined && (typeof body.revision !== "string" || !ID.test(body.revision))) issues.push({ field: "revision", reason: "wrong_type", message: "revision is a revision id of this agent" });
     if (body.effort !== undefined && !(EFFORTS as readonly unknown[]).includes(body.effort)) issues.push({ field: "effort", reason: "not_an_option", message: `effort is one of ${EFFORTS.join(", ")}` });
+    if (body.one_file_system !== undefined && body.one_file_system !== "workspace") issues.push({ field: "one_file_system", reason: "not_an_option", message: `one_file_system is "workspace" or absent: absent, the run is never given the whole disk.` });
     if (body.max_cost_usd !== undefined && !(typeof body.max_cost_usd === "number" && body.max_cost_usd > 0 && Number.isFinite(body.max_cost_usd))) issues.push({ field: "max_cost_usd", reason: "wrong_type", message: "max_cost_usd is a number above 0" });
     issues.push(...limitsIssues(body, knownProviders));
     // How far its host may raise the run's cap (ceiling/1): beside a cap, at or above it.
@@ -4439,7 +4455,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // runners' where it has none of its own: the route's check, run-create.ts), and
     // the body's own fields that would run it another way; who may send it is the route's check (run-create.ts).
     issues.push(...modelAccessBodyIssues(body, { launchHook: options.launchHook !== undefined, isolation: options.runnerApart ? "uid" : isolation }));
-    // Open egress for its computer (runegress/1): "open" alone; who may send it is the route's check (run-create.ts).
+    // Its computer's egress (run-egress.ts): "none" or "open"; who may send which is the route's check (run-create.ts).
     issues.push(...runEgressIssues(body.egress));
     // Whether the run's harness may start sub-agents, over its revision's and the server's (subagents-setting.ts).
     if (body.subagents !== undefined) issues.push(...subagentsIssues(body.subagents, "subagents"));
@@ -4679,12 +4695,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   const workspaceDisks = workspaceRoutes({
     archil, store, needAgent, listAgents: agents.list, boxesAgain,
-    jsonBody, bodyOf, bytesOf, byHost,
+    jsonBody, bodyOf, takeBody: (req) => uploads.spool(req), byHost,
   });
   const sealedModelLogins = modelLoginStore({ archil, byHost, onStore: turnOn("model_login", "the sealed model login") });
 
   const { applyRoute, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
-    bodyOf, keyedMake, agentNamed: (id) => getAgent(store, id), applyTemplate, resumeApply, mayHoldSecrets,
+    bodyOf, byServerToken, keyedMake, agentNamed: (id) => getAgent(store, id), applyTemplate, resumeApply, mayHoldSecrets,
     uploadBody: (req) => bodyOf(req, TEMPLATE_UPLOAD_BODY),
     importPackage: (body, signal) => importTemplate(importDeps, body, signal),
     deletePackage: (id, sha) => deleteTemplate(importDeps, id, sha),
@@ -4774,7 +4790,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // features.messages.revision: the same for a run's move to another version (run-revision-move.ts).
       const revisionMoves = await revisionMoveKnown(store.runners, beside).catch(() => false);
       // features.messages.turn_cost: the same for max_turn_cost_usd (runner/presence.ts turnCostKnown).
-      const turnCosts = await turnCostKnown(store.runners, beside).catch(() => false);
+      const turnCosts = await turnCostKnown(store.runners, beside).catch(() => ({ turn_cost: false, turn_cost_kept: false }));
       // features.run_tool_denies: whether every live runner's build knows a run's own tool_settings (runner/presence.ts
       // runToolDeniesKnown), since the runner that claims the run reads them, not this server; false on a read that failed.
       const runToolDenies = await runToolDeniesKnown(store.runners).catch(() => false);
@@ -4825,7 +4841,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (provider === GO_HOST_LOGIN && !runsOpenCode) continue;
         if ((await loginEgressUnkept(store.runners, store.settings, base, provider).catch(() => "unread")) === undefined) loginProviders.push(provider);
       }
-      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, files_from_run: await filesFromRunKnown(store.runners).catch(() => false), ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), ...(liveOn ? { live_location: true } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, turn_cost: turnCosts, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, ...(liveOn ? { routes: [...answer.features.workspaces.routes, ...LIVE_ROUTES.map((route) => route.name)].sort() } : {}), enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false) } };
+      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, command_seconds: await commandSecondsKnown(store.runners).catch(() => false), files_from_run: await filesFromRunKnown(store.runners).catch(() => false), ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), ...(liveOn ? { live_location: true } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...turnCosts, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, ...(liveOn ? { routes: [...answer.features.workspaces.routes, ...LIVE_ROUTES.map((route) => route.name)].sort() } : {}), enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -5058,6 +5074,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (agent && agent.purgedAt !== null) throw purgedAgent(agent);
       }
     }
+    // What an ended run's read asks of its reader again once it has waited for its build (ended-builds.ts): as above.
+    const asker = (): Asker => ({
+      signal: abortOnClose(res).signal,
+      now: /(^|,)\s*wait=0\s*(,|$)/i.test(String(req.headers.prefer ?? "")),
+      allowed: async () => {
+        const key = keyUsed.get(req);
+        if (key !== undefined && !apiKeys.has(key)) throw new ApiError("unauthenticated", "this route needs Authorization: Bearer <the token in the data directory>", {}, { "www-authenticate": "Bearer" });
+        if (await runOutOfScope(id)) throw new ApiError("not_found", `no run ${id}`);
+        const row = await store.runs.get(id);
+        if (row && row.purgedAt !== null) throw purgedRun(row);
+      },
+    });
     switch (found.name) {
       case "enrollCliLearning":
         return await sdkOwner.enrollCliLearning(req, res);
@@ -5166,14 +5194,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, extend ? 200 : 202, row, { "cache-control": "no-store" });
       }
       case "getRun":
-        return getRun(res, url, id, linkOrigin(req), ended, byHost(req), !(MCP_CALL in req) && (env[KEEP_ENV] === "1" || keptRuns?.has(id) !== false));
+        return getRun(res, url, id, linkOrigin(req), ended, byHost(req), !(MCP_CALL in req) && (env[KEEP_ENV] === "1" || keptRuns?.has(id) !== false), asker());
       case "getTimeline":
         // The router already checked workspace and purge. Check existence before query validation or SSE
         // headers, without decoding a whole journal for a moment the page immediately reads again.
         if (!ended && (!ID.test(id) || await runOutOfScope(id) || !(await store.runs.get(id)))) throw new ApiError("not_found", `no run ${id}`);
         // Awaited, not dropped: a throw from the timeline (a run gone mid-stream, a bad page) reaches the router's catch,
         // which answers; a floated rejection would hang the request with no answer.
-        return await timeline(req, res, url, id, ended);
+        return await timeline(req, res, url, id, ended, asker());
       case "sendMessage":
         return await runCommands.sendMessage(req, res, id);
       case "handPullRequestEvent":
@@ -5489,19 +5517,25 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await validateWorkflow(req, res);
       }
       case "getRunGraph":
-        return getRunGraph(res, id);
+        return getRunGraph(res, id, ended, asker());
       case "getRunUsage":
-        return await getRunUsage(res, id, ended);
+        return await getRunUsage(res, id, ended, asker()).catch(async (error: unknown) => {
+          // Purged while it waited: the answer the purge kept, as above.
+          const row = error instanceof ApiError && error.code === "purged" ? await store.runs.get(id) : undefined;
+          const usage = row && purgedRunUsage(row);
+          if (!usage) throw error;
+          return send(res, 200, usage);
+        });
       case "getRunExport":
-        return await getRunExport(res, id, url);
+        return await getRunExport(res, id, url, ended, asker());
       case "listRollouts":
         return await getRollouts(res, url);
       case "listRunRollouts":
         return await listRunRollouts(res, id, url);
       case "getRunTrace":
-        return await getRunTrace(res, id, ended);
+        return await getRunTrace(res, id, ended, asker());
       case "getRunChanges":
-        return await getRunChanges(res, id);
+        return await getRunChanges(res, id, ended, asker());
       case "pauseRun":
       case "resumeRun":
         return await runCommands.pauseOrResume(req, res, id, found.name);

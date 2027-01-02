@@ -1,3 +1,4 @@
+import { commandConflict } from "../body-fields.js";
 import type { IncomingMessage } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import type { RunOrigin } from "../agent-rows.js";
@@ -14,8 +15,8 @@ import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { MODEL_ACCESS_CODES, modelAccessOf } from "../model-access.js";
-import { refuseExistingComputerWhileEarlierRunner, refuseFilesFromRunWhileEarlierRunner, refuseLoginEgressUnkept, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
-import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
+import { refuseCommandWhileEarlierRunner, refuseExistingComputerWhileEarlierRunner, refuseFilesFromRunWhileEarlierRunner, refuseLoginEgressUnkept, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
+import { EGRESS_SERVER_ONLY, RUN_EGRESS_NONE, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
 import { noRunToken, notListed } from "../existing-computer-start.js";
 import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { type Starter, takeZone } from "../person-zone.js";
@@ -178,6 +179,13 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     if (isObject(body) && body.model_access !== undefined && !byServerToken(req)) {
       throw new ApiError("forbidden", "Only a server token can set model_access: the run's host supplies its model login.", { details: { reason: MODEL_ACCESS_CODES.serverToken, field: "model_access" } });
     }
+    if (isObject(body) && body.command_seconds !== undefined) {
+      if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set command_seconds.", { details: { reason: "server_token_only", field: "command_seconds" } });
+      if (body.computer !== undefined && !mayNameComputer(req)) throw notListed();
+      const issue = commandConflict(body);
+      if (issue && body.pane !== undefined) throw new ApiError("bad_request", issue.message, { fields: [issue] });
+      if (issue) throw invalid([issue]);
+    }
     // A runner of an earlier build would read the launch without it and run the run on a key: refused while one is there.
     if (isObject(body) && body.model_access !== undefined) {
       await refuseModelLoginWhileEarlierRunner(store.runners, modelAccessOf(body.model_access)?.provider);
@@ -187,8 +195,14 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     }
     // Open egress for the run's computer (RunCreate `egress`): the host's decision alone, like operator_system. A key made
     // in the console, the owner's or the console's session, and so every workspace member's key, is refused by name.
-    if (isObject(body) && body.egress !== undefined && !byServerToken(req)) {
+    // "none" only narrows, so anyone who may start the run sends it (run-egress.ts).
+    if (isObject(body) && body.egress !== undefined && body.egress !== RUN_EGRESS_NONE && !byServerToken(req)) {
       throw new ApiError("forbidden", `Only a server token can set egress: "${RUN_EGRESS_OPEN}" opens the run's computer to the public internet.`, { details: { reason: EGRESS_SERVER_ONLY, field: "egress" } });
+    }
+    // The workspace's whole disk holds every agent's folder (RunCreate `one_file_system`): the server's own token alone
+    // asks for it, also for a person it names.
+    if (isObject(body) && body.one_file_system !== undefined && !byServerToken(req)) {
+      throw new ApiError("forbidden", `Only a server token can set one_file_system: "workspace" gives a run the whole workspace's disk, every agent's files on it. Send the start without one_file_system.`, { details: { reason: "server_token_only", field: "one_file_system" } });
     }
     // A computer that exists already (RunCreate `computer`, existing-computer-start.ts): this server reaches it with its
     // own key at its provider, so only a token its operator lists names one.
@@ -207,6 +221,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
 
   /** What a new start of `body` waits for, asked only once no run exists under its key: a repeat is answered its run. */
   const refuseNewStart = async (body: Json): Promise<void> => {
+    if (body.command_seconds !== undefined) await refuseCommandWhileEarlierRunner(store.runners);
     if (body.files_from_run !== undefined) await refuseFilesFromRunWhileEarlierRunner(store.runners);
   };
 
@@ -247,6 +262,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const { trigger_firing: given, ...rest } = body;
       // The firing's room is checked and held as drive's is while its run is written; the firing is started with the run.
       const run = await triggers.handedStart(given, agentId, async (firing) => {
+        await refuseNewStart(rest);
         const secrets = await handed(runIn);
         const seal = startSeal(secrets);
         // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.

@@ -37,7 +37,7 @@ import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./br
 import type { ExistingMachine } from "./workspace/existing-for-claim.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
-import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
+import { egressUnread, type RunEgress, runEgressOf } from "./run-egress.js";
 import { PROJECT_SLUG } from "./projects.js";
 
 /** What a run is launched with: everything its runner needs to build the run's spec at its claim, nothing derived later.
@@ -107,6 +107,7 @@ const readMissionLaunch = (value: unknown): MissionLaunch | undefined => {
 };
 
 export interface RunLaunch {
+  readonly packedFolder?: true;
   /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start:
    *  empty where nothing may be asked for whatever the server offers later, absent where it did not say (offeredTo). */
   readonly deviceAnswers?: readonly Offer[];
@@ -214,9 +215,10 @@ export interface RunLaunch {
   /** The operator set AGENTRUN_BOX_ALLOW (box-settings.ts boxAllowSetIn): `boxAllow` is theirs, not the default. A
    *  browser is held to an operator's list and runs open under the default. Absent: the default. */
   readonly boxAllowSet?: true;
-  /** "open": its start's `egress` (RunCreate, a server token's alone: run-egress.ts), so its computer reaches the public
-   *  internet in place of `boxAllow` where its provider makes an open network (computer-deps.ts networkOf). Kept for the
-   *  run: every claim and turn of it reads it. Absent: `boxAllow`, as ever. */
+  /** Its start's `egress` (RunCreate, run-egress.ts), in place of `boxAllow` (computer-deps.ts networkOf). "none": the
+   *  programs on its computer have no network, or no computer is made. "open" (a server token's alone): its computer
+   *  reaches the public internet where its provider makes an open network. Kept for the run: every claim and turn of it
+   *  reads it. Absent: `boxAllow`, as ever. */
   readonly egress?: RunEgress;
   /** An `egress` kept on the launch that this server does not read (a later server's value, or a damaged field:
    *  run-egress.ts egressUnread), as it was kept. Never read as `egress`, nor as none: written back as it is (launchBody),
@@ -380,7 +382,7 @@ export interface LaunchDisk {
 }
 
 /** The disk a launch body names, as read back, or undefined. */
-function readDisk(value: unknown): LaunchDisk | undefined {
+export function readDisk(value: unknown): LaunchDisk | undefined {
   if (!isObject(value) || typeof value.disk_id !== "string") return undefined;
   const { kind, region } = value;
   if (kind !== "launch" && kind !== "agent" && kind !== "workspace") return undefined;
@@ -450,6 +452,7 @@ export function keepInputOrigin(stored: unknown, trigger: RunTrigger | null): Me
 export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
+    ...(launch.packedFolder ? { packed_folder: true } : {}),
     ...(launch.features ? { features: launch.features } : {}),
     ...(launch.deviceAnswers ? { device_answers: [...launch.deviceAnswers] } : {}),
     ...(launch.personDay !== undefined ? { person_day: launch.personDay } : {}),
@@ -626,6 +629,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(turnRates && { turnRates }),
     ...(hostScope ? { hostScope } : {}),
     ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
+    ...(stored.packed_folder === true ? { packedFolder: true as const } : {}),
     ...(features ? { features } : {}),
     ...(deviceAnswers ? { deviceAnswers } : {}),
     ...(personDay !== undefined ? { personDay } : {}),
@@ -668,7 +672,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(boxAllow !== undefined ? { boxAllow } : {}),
     ...(network === "allow" || network === "open" || network === "none" || network === "vendor" ? { heldNetwork: network } : {}),
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
-    ...(runEgressOf(stored.egress) ? { egress: RUN_EGRESS_OPEN } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
+    ...(runEgressOf(stored.egress) ? { egress: runEgressOf(stored.egress)! } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
     ...(existingComputer ? { existingComputer } : {}),
     ...(modelAccess === undefined && typeof stored.command_seconds === "number" ? { commandSeconds: stored.command_seconds } : {}),
     ...(filesFromRun ? { filesFromRun } : {}),

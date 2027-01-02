@@ -1,3 +1,4 @@
+import { ADAPTER_API, IMPORTED_API } from "../message-api.js";
 import { withoutPersonDay } from "../person-day.js";
 import { USER_DENIED_OPENING } from "../refusal-words.js";
 import { LIVE_TOOL } from "../device-kinds/index.js";
@@ -35,7 +36,7 @@ export type TimelineKind =
 const HOST_STEPS = ["computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held"] as const;
 export type HostStep = (typeof HOST_STEPS)[number];
 const isHostStep = (tells: unknown): tells is HostStep => (HOST_STEPS as readonly unknown[]).includes(tells);
-export const PHASES = ["runner_claimed", "model_note", ...HOST_STEPS, "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", ...SERVER_REASONS, "approval_declined"] as const;
+export const PHASES = ["runner_claimed", "turn_lost", "model_note", ...HOST_STEPS, "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", ...SERVER_REASONS, "approval_declined"] as const;
 
 /** The public `TimelineEvent` (its 13 base fields) plus the open additions, all optional. */
 export type TimelineEvent = ResultFields & {
@@ -641,6 +642,7 @@ function createMeter() {
     if (entry.kind === "pi.assistant" && message) {
       if (entry.recordedCall || data?.mirrors !== undefined) return { kind: "recorded_call" };
       const error = message.stopReason === "error";
+      const usd = costFigure(obj(obj(message.usage)?.cost)?.total);
       if (error && refused > 0) return { kind: "refusal_answer", category: "unsent" };
       if (error && proxyUnsent.length > 0) {
         const said = str(message.errorMessage) ?? "";
@@ -654,13 +656,22 @@ function createMeter() {
         if (outcome === "cap" || (outcome === "legacy" && legacyCapRefusal(message.errorMessage) === "proxy_cap")) {
           return { kind: "refusal_answer", category: "proxy_cap" };
         }
+        // Pi records a closed admission as an ordinary error answer. A request that reached a provider has a
+        // start mark, even if that provider copies the proxy's entire reply. A withdrawn start counts as none.
+        if (marked <= answered && !usd && message.api !== ADAPTER_API && message.api !== IMPORTED_API) {
+          const proxy = proxyAnswerOf(message.errorMessage);
+          if (proxy?.code === undefined && (
+            proxy?.message === "refused before it was sent: the run ended before the request could be sent" ||
+            proxy?.message === "refused before it was sent: the run parked before the request could be sent"
+          )) return { kind: "refusal_answer", category: "closed" };
+        }
       }
       const aborted = message.stopReason === "aborted";
       const name = str(message.model);
       const provider = str(message.provider);
       return {
         kind: "assistant_answer", aborted,
-        usd: costFigure(obj(obj(message.usage)?.cost)?.total),
+        usd,
         tokens: aborted ? undefined : tokensOf(message.usage, error),
         model: name ? metricName(provider ? `${provider}/${name}` : name) : undefined,
       };
@@ -702,6 +713,7 @@ function createMeter() {
         else refused += 1;
         break;
       case "refusal_answer":
+        if (event.category === "closed") return "mark";
         if (event.category === "unsent") refused -= 1;
         else {
           refusedAny = true;
@@ -1621,7 +1633,7 @@ function createProjector(options: TimelineOptions) {
       // Only the row naming a claim's runner keeps a `runner` beside its words (runner/adapter-loop.ts claimedByEntry).
       const claimed = typeof obj(entry.data)?.runner === "string";
       const tells = obj(entry.data)?.tells;
-      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: "runner_claimed" as const } : isHostStep(tells) ? { phase: tells } : {}), ...(sandbox ? { sandbox } : {}) }));
+      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: "runner_claimed" as const } : tells === "turn_lost" || isHostStep(tells) ? { phase: tells } : {}), ...(sandbox ? { sandbox } : {}) }));
     } else if (entry.kind === USER_SHELL) {
       // A person's command and its output, as the model's record has them: redacted by the host once more before any cut,
       // as a person's message is. Its rows are a call's pair, the person's, so a client shows it as a command that ran.
