@@ -81,6 +81,7 @@ def tick(state, queue, stopping=None):
             queue.session_details_enabled = capabilities.get('session_details') is True
             server_commands = capabilities.get('commands') is True or capabilities.get('session_replies') is True
             queue.commands_enabled = bool(state.data.get('allow_remote_commands') is True and server_commands)
+            queue.command_session_id_enabled = capabilities.get('command_session_id') is True
             queue.learning_associations_enabled = (capabilities.get('cli_learning') or {}).get('session_association') is True
         except (APIError, OSError):
             queue.usage_harnesses = set()
@@ -88,6 +89,7 @@ def tick(state, queue, stopping=None):
             queue.session_labels_enabled = False
             queue.session_details_enabled = False
             queue.commands_enabled = False
+            queue.command_session_id_enabled = False
             queue.learning_associations_enabled = False
         queue.usage_capability_checked_at = time.monotonic()
     try:
@@ -533,17 +535,37 @@ def process_commands(state, queue, epoch, stopping=None):
         queue.active_command_ids = active_ids
 
     def post_complete(cmd_id, lease_id, result_payload):
+        body = {**result_payload, "lease_id": lease_id}
+        if not getattr(queue, "command_session_id_enabled", False):
+            body.pop("external_session_id", None)
         try:
             request(
                 epoch["origin"],
                 epoch["credential"],
                 "POST",
                 f"{prefix}/commands/{cmd_id}/complete",
-                {**result_payload, "lease_id": lease_id},
+                body,
             )
         except APIError as error:
             if error.status == 401:
                 raise
+            if error.status == 422 and "external_session_id" in body:
+                # Older servers forbid unknown fields on command completion; retry once without it.
+                queue.command_session_id_enabled = False
+                fallback_body = {k: v for k, v in body.items() if k != "external_session_id"}
+                try:
+                    request(
+                        epoch["origin"],
+                        epoch["credential"],
+                        "POST",
+                        f"{prefix}/commands/{cmd_id}/complete",
+                        fallback_body,
+                    )
+                except APIError as retry_error:
+                    if retry_error.status == 401:
+                        raise
+                except OSError:
+                    pass
         except OSError:
             pass
 
@@ -737,6 +759,11 @@ def process_commands(state, queue, epoch, stopping=None):
                 active_ids.discard(cmd_id)
 
             result_payload = {"status": result["status"]}
+            if kind == "start_session" and result.get("native_session_id"):
+                try:
+                    result_payload["external_session_id"] = state.identity(harness, result["native_session_id"])
+                except ValueError:
+                    pass
             if result.get("reply_text"):
                 result_payload["reply_text"] = result["reply_text"]
             if result.get("model"):

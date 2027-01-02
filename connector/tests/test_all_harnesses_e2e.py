@@ -2037,3 +2037,183 @@ class AllHarnessesE2ETest(TestCase):
         self.assertEqual(reloaded["selections_revision"], 2)
         self.assertEqual(reloaded["selections"], [sel_a])
 
+    def test_start_session_reports_opaque_external_session_id_and_falls_back_on_old_server(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        from agentrun_connector.replies import _parse_stream_output
+
+        # 1. Stream parser extracts native session ids for the 6 structured-output harnesses and None for plain-text ones.
+        samples = {
+            "claude": ('{"type":"result","session_id":"cl-new-1","result":"ok"}\n', "cl-new-1"),
+            "codex": ('{"type":"thread.started","thread_id":"cx-new-1"}\n{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n', "cx-new-1"),
+            "pi": ('{"type":"session","id":"pi-new-1"}\n{"type":"result","result":"ok"}\n', "pi-new-1"),
+            "opencode": ('{"type":"text","sessionID":"oc-new-1","part":{"text":"ok"}}\n', "oc-new-1"),
+            "cursor": ('{"type":"result","session_id":"cu-new-1","result":"ok"}\n', "cu-new-1"),
+            "antigravity": ('{"type":"result","conversation_id":"ag-new-1","result":"ok"}\n', "ag-new-1"),
+            "goose": ("Goose plain text answer\n", None),
+            "copilot": ("Copilot plain text answer\n", None),
+        }
+        for harness, (stdout_text, expected_id) in samples.items():
+            parsed = _parse_stream_output(harness, stdout_text)
+            self.assertEqual(parsed["native_session_id"], expected_id, f"{harness}: {parsed}")
+
+        # 2. Live daemon.tick() with new server capability, old server (no capability), and 422 fallback.
+        pi_new_file = self.root / "pi" / "sessions" / "--demo--" / "20261229_pi-started-42.jsonl"
+        fake_pi = self.root / "fake-pi-start.sh"
+        fake_pi.write_text(
+            "#!/bin/sh\n"
+            "ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n"
+            f"printf '{{\"type\":\"session\",\"id\":\"pi-started-42\",\"cwd\":{json.dumps(str(self.project))},\"timestamp\":\"%s\"}}\\n' \"$ts\" > {json.dumps(str(pi_new_file))}\n"
+            f"printf '{{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"Start task\"}}}}\\n' \"$ts\" >> {json.dumps(str(pi_new_file))}\n"
+            "printf '{\"type\":\"session\",\"id\":\"pi-started-42\"}\\n'\n"
+            "printf '{\"type\":\"result\",\"result\":\"Started cleanly\"}\\n'\n"
+        )
+        fake_pi.chmod(fake_pi.stat().st_mode | stat.S_IXUSR)
+
+        def run_case(*, advertise_capability: bool, reject_extra_422: bool):
+            case_dir = self.root / f"state-start-{advertise_capability}-{reject_extra_422}"
+            state = State(case_dir)
+            with mock.patch("agentrun_connector.adapters.command_json", return_value=None):
+                discover(state)
+            selections = [{
+                "source_id": "src-pi",
+                "harness": "pi",
+                "mode": "harness",
+                "external_session_id": None,
+                "include_future_sessions": True,
+            }]
+            state.complete_connection({
+                "origin": "http://127.0.0.1:1",
+                "workspace_id": "team:T1",
+                "connector_id": "conn_start",
+                "credential": "arc_" + "s" * 64,
+                "credential_expires_at": "2027-01-01T00:00:00Z",
+                "selections": selections,
+                "approved_selections": selections,
+                "selections_revision": 1,
+                "allow_remote_commands": True,
+                "remote_tools": "own-config",
+                "observing": True,
+                "ingestion_mode": "polling",
+                "disconnected": False,
+            })
+            queued_cmds = [{
+                "command_id": "cmd_start_1",
+                "lease_id": "lease_start_1",
+                "kind": "start_session",
+                "harness": "pi",
+                "external_session_id": None,
+                "message": "Start task",
+            }]
+            complete_attempts = []
+            received_events = []
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    if self.path.startswith("/api/v2/control/connectors/capabilities"):
+                        body = {
+                            "version": 1,
+                            "ingestion_modes": ["polling"],
+                            "supported_harnesses": list(ALL_HARNESSES),
+                            "session_details": False,
+                            "commands": True,
+                            "session_replies": True,
+                            "agent_deploy": True,
+                            "logs_formats": [],
+                            "logs_endpoint_template": "",
+                            "selections_revision_header": "",
+                            "max_log_records": 100,
+                            "max_payload_bytes": 65536,
+                            "privacy": {"metadata_only": True, "session_id_format": "sha256", "raw_session_ids": False},
+                        }
+                        if advertise_capability:
+                            body["command_session_id"] = True
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(json.dumps(body).encode())
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    data = json.loads(self.rfile.read(length) or b"{}")
+                    if self.path.endswith("/heartbeat"):
+                        body = {
+                            "connector_id": "conn_start",
+                            "selections_revision": 1,
+                            "selections": selections,
+                            "heartbeat_interval_seconds": 30,
+                            "pending_commands": len(queued_cmds),
+                        }
+                    elif self.path.endswith("/events"):
+                        received_events.extend(data["events"])
+                        body = {"accepted_event_ids": [e["event_id"] for e in data["events"]]}
+                    elif self.path.endswith("/commands/poll"):
+                        batch = list(queued_cmds)
+                        queued_cmds.clear()
+                        body = {"commands": batch}
+                    elif "/commands/" in self.path and self.path.endswith("/complete"):
+                        complete_attempts.append(data)
+                        if reject_extra_422 and "external_session_id" in data:
+                            self.send_response(422)
+                            self.end_headers()
+                            self.wfile.write(json.dumps({"detail": [{"type": "extra_forbidden", "loc": ["body", "external_session_id"]}]}).encode())
+                            return
+                        body = {"command_id": "cmd_start_1", "status": data["status"]}
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(body).encode())
+
+            server = HTTPServer(("127.0.0.1", 0), Handler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                state.data["origin"] = f"http://127.0.0.1:{port}"
+                state.save()
+                queue = Queue(case_dir)
+                try:
+                    queue.usage_harnesses = set()
+                    queue.session_labels_enabled = False
+                    queue.session_details_enabled = False
+                    queue.commands_enabled = False
+                    queue.learning_associations_enabled = False
+                    queue.usage_capability_checked_at = 0
+                    with mock.patch("agentrun_connector.adapters.command_json", return_value=None), \
+                         mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(fake_pi)}):
+                        tick(state, queue)
+                    return state, queue.command_session_id_enabled, complete_attempts, received_events
+                finally:
+                    queue.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        # Case A: new server advertises command_session_id -> sends opaque external_session_id matching observed event.
+        state_a, cap_a, attempts_a, events_a = run_case(advertise_capability=True, reject_extra_422=False)
+        self.assertTrue(cap_a)
+        self.assertEqual(len(attempts_a), 1)
+        expected_ext = state_a.identity("pi", "pi-started-42")
+        self.assertEqual(attempts_a[0].get("external_session_id"), expected_ext)
+        self.assertNotEqual(expected_ext, "pi-started-42")
+        self.assertTrue(any(e["external_session_id"] == expected_ext for e in events_a))
+
+        # Case B: old server omits capability -> omits external_session_id on first try (zero 422s).
+        _, cap_b, attempts_b, _ = run_case(advertise_capability=False, reject_extra_422=True)
+        self.assertFalse(cap_b)
+        self.assertEqual(len(attempts_b), 1)
+        self.assertNotIn("external_session_id", attempts_b[0])
+
+        # Case C: server advertised capability but returned 422 extra_forbidden -> retries once without external_session_id.
+        _, cap_c, attempts_c, _ = run_case(advertise_capability=True, reject_extra_422=True)
+        self.assertFalse(cap_c)
+        self.assertEqual(len(attempts_c), 2)
+        self.assertIn("external_session_id", attempts_c[0])
+        self.assertNotIn("external_session_id", attempts_c[1])
+
+

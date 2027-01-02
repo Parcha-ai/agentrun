@@ -653,7 +653,7 @@ def _parse_stream_output(harness, stdout_text):
         parsed_any_json = True
 
         # Session ID detection across harness JSON streams
-        for key in ("session_id", "sessionId", "thread_id", "conversation_id", "chatId"):
+        for key in ("session_id", "sessionId", "sessionID", "thread_id", "conversation_id", "chatId"):
             if isinstance(obj.get(key), str) and obj[key]:
                 session_id = obj[key]
         if isinstance(obj.get("model"), str) and obj["model"]:

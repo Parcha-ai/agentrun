@@ -56,6 +56,7 @@ class Capabilities(Envelope):
     session_labels: bool = False
     session_details: bool = False
     commands: bool = False
+    command_session_id: bool = False
     session_replies: bool = False
     agent_deploy: bool = False
     cli_learning: dict | None = None
