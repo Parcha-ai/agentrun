@@ -4,7 +4,9 @@
 // codes, check()'s shapes and cap, and an exec's stdin, stdout, stderr, exit code and kill. The adapter's lifecycle is
 // tested once, against its fake host (hosted-provider.test.mjs); Agent37's own is proven live.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { codeOfError } from "../dist/hosted/process.js";
 import { PROVIDERS, offerOf, providerSizes } from "../dist/index.js";
@@ -560,11 +562,11 @@ function stateOf(pid) {
 	}
 }
 
-test("a kill whose walk outlasts the grace, on an sshd that hangs up a closed channel's command, still ends every process it stopped: none is left stopped", async (t) => {
-	// The kill is held mid-walk past the adapter's 2 s grace, as a loaded host's scheduler held it (2.6-6.1 s at nice 19),
+test("a kill whose walk outlasts the wait for its answer, on an sshd that hangs up a closed channel's command, still ends every process it stopped: none is left stopped", async (t) => {
+	// The kill is held mid-walk past the 15 s the adapter waits for its answer, as a loaded host's scheduler can hold it,
 	// so its channel is closed under it, and this sshd hangs up the command of a channel that closes. The kill stays
-	// stopped until that hangup reaches it (10 s at the latest), so it can't finish before the hangup it must survive.
-	const fake = await fakeAgent37({ hangup: true, holdKills: 10_000 });
+	// stopped until that hangup reaches it (60 s at the latest), so it can't finish before the hangup it must survive.
+	const fake = await fakeAgent37({ hangup: true, holdKills: 60_000 });
 	t.after(() => fake.sshd.close());
 	const host = new Agent37Provider(fake.options).host;
 	const value = await host.create(request(), CTX);
@@ -582,8 +584,9 @@ test("a kill whose walk outlasts the grace, on an sshd that hangs up a closed ch
 		}
 	});
 	await proc.kill();
+	assert.equal(proc.killConfirmed?.(), false, "a kill with no answer is not called done");
 	assert.equal(await proc.wait(), -1);
-	assert.equal(fake.sshd.state.held, 1, "the kill was held mid-walk, past the grace");
+	assert.equal(fake.sshd.state.held, 1, "the kill was held mid-walk, past the wait for its answer");
 	assert.ok(await until(() => fake.sshd.state.hungUpHeld === 1, 15_000), "the held kill was hung up while still stopped");
 	// The command's own sh, the pid the kill was given (its last two words: pid and start time), which it stops first.
 	const kill = fake.sshd.runs.find(({ command }) => isKill(command));
@@ -592,6 +595,104 @@ test("a kill whose walk outlasts the grace, on an sshd that hangs up a closed ch
 	assert.ok(await killsExited(fake.sshd), "the kill command exited");
 	const gone = await until(() => !pids.some(alive));
 	assert.ok(gone, `every process is gone, none left stopped (the sh, then the sleeps): ${[sh, ...pids.slice(0, -1)].map((pid) => `${pid} ${stateOf(pid)}`).join(", ")}`);
+});
+
+/** An instance whose sshd holds each kill mid-walk for holdKills ms, and one exec on it once script printed count pids. */
+async function held(t, holdKills, script, count, args = [], sshd = {}) {
+	const fake = await fakeAgent37({ holdKills, ...sshd });
+	const pids = [];
+	// A red run leaves these stopped or running: ended here by their own pids, whatever the case found.
+	t.after(async () => {
+		for (const pid of pids) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				// Gone.
+			}
+		}
+		await fake.sshd.close();
+	});
+	const host = new Agent37Provider(fake.options).host;
+	const value = await host.create(request(), CTX);
+	const { proc, seen } = await started(host, value.id, ["sh", "-c", script, ...args], false);
+	const printed = () => seen.text.trim().split("\n").filter(Boolean).map(Number);
+	assert.ok(await until(() => printed().length === count), "the processes started");
+	pids.push(...printed());
+	return { fake, proc, pids, printed };
+}
+
+/** The pid the shared kill was given (its command's last two words: pid and start time). */
+const killedPid = (fake) => Number(/ (\d+) \d+$/.exec(fake.sshd.runs.find(({ command }) => isKill(command)).command)[1]);
+
+/** Whether pid has ended: gone, or not yet reaped. */
+const ended = (pid) => ["gone", "Z", "X"].includes(stateOf(pid));
+
+const states = (pids) => pids.map((pid) => `${pid} ${stateOf(pid)}`).join(", ");
+
+test("a kill whose walk takes longer than the grace answers once the process is gone, not while it is only paused", async (t) => {
+	const { fake, proc, pids } = await held(t, 4_000, "sleep 306 & echo $!; wait", 1);
+	await proc.kill();
+	const all = [killedPid(fake), ...pids];
+	assert.equal(fake.sshd.state.held, 1, "the kill was held mid-walk, past the grace");
+	assert.ok(all.every(ended), `gone when kill() answers (the sh, then the sleep): ${states(all)}`);
+	assert.equal(proc.killConfirmed(), true);
+	assert.equal(await proc.wait(), -1);
+});
+
+/** A fake sshd's rewrite that puts a shell function in each kill's script, first, before its trap: over the builtin kill. */
+const inKill = (define) => (command) => (isKill(command) ? command.replace(`trap "" HUP PIPE`, (first) => `${define()}\n${first}`) : command);
+
+test("the children of a killed process are gone when kill() answers, one started during the walk too", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "kill-walk-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const [go, begun] = [join(dir, "go"), join(dir, "begun")];
+	// The first child starts a child of its own once go is there (a builtin loop, so it has none before), then says so.
+	const script = `sh -c 'while [ ! -e "$0" ]; do :; done; sleep 307 & echo $!; : >"$1"; wait' "$0" "$1" & echo $!; setsid sleep 308 & echo $!; wait`;
+	// Once the walk has paused its first process, and before it looks for any other, it has that child started, then
+	// takes longer than the grace.
+	const rewrite = inKill(
+		() => `kill() { command kill "$@" || return; if [ "$1" = -STOP ] && [ ! -e ${go} ]; then : >${go}; i=0; while [ ! -e ${begun} ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; sleep 4; fi; }`,
+	);
+	const { fake, proc, pids, printed } = await held(t, undefined, script, 2, [go, begun], { rewrite });
+	await proc.kill();
+	assert.ok(await until(() => printed().length === 3, 3_000), "a child started during the walk");
+	pids.push(printed()[2]);
+	const all = [killedPid(fake), ...pids];
+	assert.ok(all.every(ended), `all gone when kill() answers: ${states(all)}`);
+	assert.equal(proc.killConfirmed(), true);
+});
+
+test("a kill that may not end one of the children is not confirmed", async (t) => {
+	let spared;
+	// The kill's own shell refuses SIGKILL for that one pid, as a kernel does for a process of another user.
+	const refusing = () =>
+		`kill() { [ "$1" = -KILL ] || { command kill "$@"; return; }; shift; r=0; for p; do if [ "$p" = ${spared} ]; then r=1; else command kill -KILL "$p" || r=1; fi; done; return $r; }`;
+	const rewrite = inKill(refusing);
+	const { fake, proc, pids } = await held(t, undefined, "sleep 311 & echo $!; wait", 1, [], { rewrite });
+	[spared] = pids;
+	await proc.kill();
+	assert.ok(await killsExited(fake.sshd), "the kill command exited");
+	assert.ok(ended(killedPid(fake)), "the command's sh is gone");
+	assert.equal(stateOf(spared), "T", "the child the kill may not end is still there, paused");
+	assert.equal(proc.killConfirmed(), false);
+});
+
+test("on a connection that gives no answer, kill() still ends in a bounded time, and says the kill was not confirmed", { timeout: 40_000 }, async (t) => {
+	const { fake, proc } = await held(t, undefined, "echo $$; exec sleep 309", 1);
+	fake.ws.silence();
+	const from = Date.now();
+	await proc.kill();
+	assert.ok(Date.now() - from < 20_000, `kill() answered after ${Date.now() - from} ms`);
+	assert.equal(await proc.wait(), -1);
+	assert.equal(proc.killConfirmed?.(), false);
+});
+
+test("a connection lost before a kill confirms nothing", async (t) => {
+	const { fake, proc } = await held(t, undefined, "echo $$; exec sleep 310", 1);
+	fake.sshd.dropAll();
+	assert.equal(await proc.wait(), -1);
+	await proc.kill();
+	assert.equal(proc.killConfirmed?.(), false);
 });
 
 test("kill closes its own channel and leaves another exec on the same connection running", async (t) => {

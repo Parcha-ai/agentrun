@@ -857,7 +857,7 @@ export const PID_WRAPPER = ["sh", "-c", `${PID_ECHO} >&2; exec "$@"`, "sh"];
  * killed. When the pid leads its own process group (field 5), as a command an sshd starts does, every process in that
  * group is taken too: a background job whose parent exited is under no process the walk finds, but still in the group.
  * A pid that leads no group of its own is let be past its tree, so a kill never reaches what it didn't start.
- * Once it starts it finishes, whatever becomes of the channel that started it: the walk can outlast the adapter's grace
+ * Once it starts it finishes, whatever becomes of the channel that started it: the walk can outlast the adapter's wait
  * on a loaded machine, which then closes that channel, and an sshd may hang up its command (SIGHUP) or close its pipes.
  * So it ignores SIGHUP and SIGPIPE and writes nowhere, and never leaves what it stopped stopped. (A SIGKILL mid-walk
  * still can: nothing in the walk outlives it.)

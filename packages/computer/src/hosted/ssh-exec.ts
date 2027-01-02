@@ -77,10 +77,17 @@ export interface Ssh2Module {
 const KEEPALIVE_MS = 5_000;
 const KEEPALIVE_COUNT_MAX = 2;
 /**
- * How long a kill waits for its own kill command, then for its channel to close before wait() answers -1 anyway; and
- * how long an ended SSH connection has to close before its tunnel is dropped.
+ * How long a kill waits for the process's pid, then for a channel for its kill command, then for the process's channel
+ * to close before wait() answers -1 anyway; and how long an ended SSH connection has to close before its tunnel is
+ * dropped.
  */
 const KILL_GRACE_MS = 2_000;
+/**
+ * How long a kill waits for its kill command's answer. The command pauses the process, then walks /proc for what is
+ * under it before it kills: seconds on a machine with thousands of processes, and longer on a loaded one. Past this the
+ * command may still be walking, so the kill is not confirmed.
+ */
+const KILL_ANSWER_MS = 15_000;
 /**
  * How many channels (execs and kills) one SSH connection carries at once; the next opens a second connection. OpenSSH's
  * sshd takes MaxSessions (default 10) sessions on one connection and refuses the next. A vendor does not always say which
@@ -440,12 +447,12 @@ export class SshExec {
 	 * the exit and the close together (seen live), and they are emitted before an await after it would resume. A channel
 	 * that opens after its bound passed is closed: the connection is shared, so nothing else would close it.
 	 */
-	async #channel(client: Ssh2Client, command: string, ms: number, signal: AbortSignal | undefined, what: string): Promise<{ channel: Ssh2Channel; closed: Promise<number> }> {
+	async #channel(client: Ssh2Client, command: string, ms: number, signal: AbortSignal | undefined, what: string): Promise<{ channel: Ssh2Channel; closed: Promise<number>; reported: () => boolean }> {
 		const bound = boundOf(ms, signal, what);
 		let late = false;
 		try {
 			return await Promise.race([
-				new Promise<{ channel: Ssh2Channel; closed: Promise<number> }>((resolve, reject) => {
+				new Promise<{ channel: Ssh2Channel; closed: Promise<number>; reported: () => boolean }>((resolve, reject) => {
 					client.exec(command, (error, channel) => {
 						if (error) return reject(error);
 						if (late) {
@@ -453,11 +460,13 @@ export class SshExec {
 							return channel.close();
 						}
 						let code = -1;
+						let reported = false;
 						channel.on("exit", (status) => {
+							reported = true;
 							code = typeof status === "number" ? status : -1;
 						});
 						channel.on("error", () => {});
-						resolve({ channel, closed: new Promise<number>((done) => channel.on("close", () => done(code))) });
+						resolve({ channel, closed: new Promise<number>((done) => channel.on("close", () => done(code))), reported: () => reported });
 					});
 				}),
 				bound.promise,
@@ -475,7 +484,7 @@ export class SshExec {
 	 * the caller lets go. A channel that fails to open (the connection died under it, or its sshd took no more sessions)
 	 * retires that connection and is opened once more on a fresh one.
 	 */
-	async #start(id: string, command: string, ctx: HostCall, what: string): Promise<{ link: Link; channel: Ssh2Channel; closed: Promise<number> }> {
+	async #start(id: string, command: string, ctx: HostCall, what: string): Promise<{ link: Link; channel: Ssh2Channel; closed: Promise<number>; reported: () => boolean }> {
 		for (let attempt = 1; ; attempt++) {
 			const { link, client } = await this.#lease(id, ctx);
 			try {
@@ -507,8 +516,10 @@ export class SshExec {
 	 * connection (#start). stdout and stderr are the channel's, piped, the wrapper's line taken off stderr; end sends end
 	 * of file. wait answers once the channel closes, with the exit-status, or -1 for an exit by signal or none. kill
 	 * starts pidKill over a channel of its own (on a connection with room), which ends the process and every process
-	 * under it, then closes the exec's channel, never a connection; if the close does not come, wait answers -1 and the
-	 * connection takes no new channel.
+	 * under it, and waits for its answer (KILL_ANSWER_MS); then it closes the exec's channel, never a connection; if the
+	 * close does not come, wait answers -1 and the connection takes no new channel. killConfirmed says whether the kill
+	 * command answered that no process it found is left unsignalled, or the process's exit had come before the kill: false
+	 * after a kill with no answer, or one that may not end a process it found.
 	 */
 	async exec(id: string, argv: readonly string[], ctx: HostCall): Promise<MachineProcess> {
 		// Elevate before capturing the PID, so it names the command rather than a sudo monitor.
@@ -537,7 +548,7 @@ export class SshExec {
 		void opened.closed.then(done);
 		let confirmed = false;
 		return {
-			...(this.#sudo ? { killConfirmed: () => confirmed } : {}),
+			killConfirmed: () => confirmed,
 			stdout,
 			stderr,
 			write: (bytes) =>
@@ -552,23 +563,25 @@ export class SshExec {
 			},
 			wait: () => exited,
 			kill: async () => {
+				// A channel that closed with no exit (a connection that was lost) says nothing of its process.
 				if (closed) {
-					confirmed = true;
+					confirmed ||= opened.reported();
 					return;
 				}
 				// The pid is the machine's, so the kill's channel goes on any connection with room, counted like an exec's. No
 				// pid line within the grace (or the process ended meanwhile): closing the channel below is what is left.
 				const target = await pid(KILL_GRACE_MS);
-				confirmed = closed;
+				if (closed) confirmed ||= opened.reported();
 				if (target !== undefined && !closed) try {
 					channel.killing?.();
-					const killer = await this.#start(id, command(pidKill(target, this.#sudo)), { timeoutMs: KILL_GRACE_MS }, `the kill in ${id}`);
+					// The checked kill: it answers 0 only when no process it found is left unsignalled.
+					const killer = await this.#start(id, command(pidKill(target, true)), { timeoutMs: KILL_GRACE_MS }, `the kill in ${id}`);
 					killer.channel.resume();
 					killer.channel.stderr.resume();
 					killer.channel.eof();
-					const grace = boundOf(KILL_GRACE_MS, undefined, `the kill in ${id}`);
+					const answer = boundOf(KILL_ANSWER_MS, undefined, `the kill in ${id}`);
 					try {
-						confirmed = (await Promise.race([killer.closed, grace.promise])) === 0;
+						confirmed = (await Promise.race([killer.closed, answer.promise])) === 0;
 					} catch {
 						try {
 							killer.channel.close();
@@ -576,7 +589,7 @@ export class SshExec {
 							// Closed already.
 						}
 					} finally {
-						grace.clear();
+						answer.clear();
 						this.#letGo(killer.link);
 					}
 				} catch {
