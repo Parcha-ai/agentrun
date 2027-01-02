@@ -189,7 +189,7 @@ import type { ScriptComputer, WorkspaceCall } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
 import { saidInMoney, type RunMoney } from "../host-cap.js";
 import { SERVER_NOTE_LABEL, allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, typicalForWork, workNeedsFor, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION, leastFigure, leastMoney, money, NO_SUM_REFUSAL } from "@parcha/agentrun-kernel/kernel/cap";
-import { everLed, everWoke, goesOnAfter, leftToWakes, pauseTakesWakes, startsTurn, workedBefore } from "../going-on.js";
+import { everLed, everWoke, goesOnAfter, leftToWakes, restTakesWakes, startsTurn, workedBefore } from "../going-on.js";
 import { PORT_PROVIDER, portModels, type PortModels, refusedForItsWindow, tierProvider } from "../port-models.js";
 
 /** The run's cap's config, as its spec gives it: the kernel runCap's options but its sessions (the loop's own), and
@@ -1825,7 +1825,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const tell = (): void => {
       if (told || !turnOver || stands || !harness || !root) return;
       const [journal, rootOf] = [harness, root];
-      told = journal.commit((tx) => tx.appendEntry(rootOf.id, { kind: HOLD_TURN, data: { at: now() } as unknown as JsonValue }), context).catch(() => undefined);
+      // Its record unread, the hold says nothing of wakes.
+      told = entriesOf(gate!.journal, rootOf.id, context).catch(() => []).then((entries) => journal.commit((tx) => {
+        holdOpens = opensToWakes(entries);
+        return tx.appendEntry(rootOf.id, { kind: HOLD_TURN, data: { at: now(), ...(everWoke(entries) || everLed(entries) ? { takesWakes: holdOpens } : {}) } as unknown as JsonValue });
+      }, context)).catch(() => undefined);
     };
     // A message left for the run's next claim (steer): no turn here takes it, so the run parks for it, unless something
     // that keeps the idle bound from parking keeps the run.
@@ -1840,7 +1844,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     };
     try {
       // Under `holding`: a message placed while this reads or commits is the next turn's.
-      stands = turnOver && !heldBefore && root !== undefined && heldSince(await entriesOf(gate!.journal, root.id, context)) !== undefined;
+      const held = turnOver && !heldBefore && root !== undefined ? await entriesOf(gate!.journal, root.id, context) : [];
+      stands = heldSince(held) !== undefined;
+      if (stands) holdOpens = restTakesWakes(held);
+      // A stop pressed before this read it.
+      if (pressedNow()) await shutHold()?.catch(() => undefined);
       heldBefore ||= turnOver;
       if (turnOver && !stands) attached.used();
       if (attached.woken && !resumed && harness && gate && !gate.sealed) {
@@ -1878,6 +1886,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       holding = false;
       rests("clients", false);
       await told;
+      holdOpens = false;
     }
     return !ended && afterTurn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted;
   };
@@ -2308,11 +2317,31 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** A person's stop that this claim read in the session's own record alone: said at that turn's end. */
   let stopFound = false;
   const pressedNow = (): boolean => pressedIn !== undefined && pressedIn === turnNow;
+  /** Whether the newest hold on the record says that the run's own wakes may open it (`takesWakes`). */
+  let holdOpens = false;
+  /** Whether the run's own wakes, its workers' news too, may open it as it rests: after a turn that completed and that no
+   *  client stopped, a stop that came late too. One with no turn since its last rest is as that one was. */
+  const opensToWakes = (entries: Awaited<ReturnType<typeof entriesOf>>): boolean =>
+    !pressedNow() && ((endedWell !== undefined && endedWell === turnNow && (endedWell === tookOver ? !heldForClients(entries) : entries.slice(rootAtOpen).some(startsTurn)) && (everWoke(entries) || everLed(entries))) || restTakesWakes(entries));
   /** A client's own stop of the turn under way: kept in mind for that turn's end, however late it comes (EndData.brokeOff),
    *  one that arrives once the turn is over too: a client sends none while it shows no turn. */
   const escape = async (from: "terminal" | "message" = "terminal"): Promise<() => Promise<void>> => {
     if (turnNow === undefined) escapedFirst = true;
     else escapedIn = pressedIn = turnNow;
+    const [shut, stopped] = [shutHold(), stopOnRecord(from)];
+    // Their failures are the caller's, who waits for both below.
+    shut?.catch(() => void (holdOpens = true));
+    return async () => void (await Promise.all([shut, stopped()]));
+  };
+  /** The turn is over and its hold says that wakes may open the run: said anew, for the claim that pauses it. */
+  const shutHold = (): Promise<unknown> | undefined => {
+    if (!holdOpens || !harness || !root || session?.state === "open_turn") return undefined;
+    holdOpens = false;
+    const [on, conversation] = [harness, root.id];
+    return on.commit((tx) => tx.appendEntry(conversation, { kind: HOLD_TURN, data: { at: now(), takesWakes: false } as unknown as JsonValue }), context);
+  };
+  /** A client's stop of the turn at work, on the run's record. What it returns waits for its write. */
+  const stopOnRecord = (from: "terminal" | "message"): (() => Promise<void>) => {
     // At once, not at the turn's end, which a call that lets go late holds up. A claim that takes the turn up from then on
     // finds it stopped. pi's own is written ahead of the cut, whose mark in pi's record names nobody.
     if (cliRecord || specNow?.record === "loop") return async () => cliRecord?.stopped(() => stopLeaves(true));
@@ -5237,7 +5266,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         else if (alone) data = { state: "ended" };
         else for (;;) {
           turnNow = turn;
-          if (escapedFirst && turn !== fromRecord && !firstFromClient) escapedIn = pressedIn = turn;
+          if (escapedFirst && !firstFromClient) {
+            pressedIn = turn;
+            // One read over from the record has its answer: nothing of it is told as stopped.
+            if (turn !== fromRecord) escapedIn = turn;
+          }
           escapedFirst = false;
           // The message that opened this claim had its stop before there was a turn to stop (stopIfStopped): it is this one's.
           if (stoppedUnbegun) pressedIn = turn;
@@ -6238,10 +6271,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // Parked for a message left for the next claim, its clients are not told it paused: they would wait for a person.
     if (!leftForNextTurn) specNow?.attached?.pausing?.();
     const summary = IDLE_PAUSED_WORDS;
-    // The run's own wakes, its workers' news too, may open the pause after a turn that completed and that no client
-    // stopped, a stop that came late too. One with no turn since the pause before is as that one was.
-    const entries = await entriesOf(theGate.journal, conversation.id, context);
-    const takesWakes = !pressedNow() && ((endedWell !== undefined && endedWell === turnNow && (endedWell === tookOver ? !heldForClients(entries) : entries.slice(rootAtOpen).some(startsTurn)) && (everWoke(entries) || everLed(entries))) || pauseTakesWakes(entries));
+    const takesWakes = opensToWakes(await entriesOf(theGate.journal, conversation.id, context));
     const parked = theGate.expect(writesEntry(HOST_PHASE, (data) => data.summary === summary), { run: { state: "parked", summary } });
     parked.catch(() => undefined);
     await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now(), ...(takesWakes ? { takesWakes } : {}) } }), context);
