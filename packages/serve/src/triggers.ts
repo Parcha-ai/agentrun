@@ -2839,12 +2839,21 @@ export class Triggers {
     } catch (error) {
       // Another delivery of the firing wrote first, or its conversation moved off the run: read again below.
       if (!(error instanceof FiringMoved || error instanceof ConversationMoved)) {
-        // A delivery that named the mode it is sent as (expect_mode) and was refused for it leaves the firing as it was:
-        // the host delivers it again as the mode the run takes it as, or as its next turn.
+        // The host can bring the same firing again with the mode the run takes, or as its next turn.
         const modeRefused = error instanceof ApiError && error.code === "precondition_failed" && (error.extra.details as { reason?: unknown } | undefined)?.reason === "mode_not_expected";
         // So does one refused for the figure it brings (max_turn_cost_usd): the host delivers it again without one.
         const figureRefused = error instanceof ApiError && (error.extra.fields as { field?: unknown }[] | undefined)?.some((one) => one.field === TURN_FIGURE_FIELD) === true;
-        if (error instanceof ApiError && !RETRYABLE.has(error.code) && !modeRefused && !figureRefused) await this.undelivered(trigger.id, firing, runId, conversation, error);
+        if (modeRefused || figureRefused) {
+          // Count from recording, so another refusal never buys more time or shortens a late handoff.
+          const startBy = firing.at + 45 * 60_000;
+          if (!own && !team && state.kind === "awaiting_host_delivery" && state.startBy < startBy) {
+            try {
+              await this.store.triggers.settle(triggerId, key, { status: "sent", runId, startBy, startByWas: state.startBy });
+            } catch (failure) {
+              this.deps.say({ condition: "trigger_start_by_kept", trigger: triggerId, firing: key, error: String((failure as Error)?.message ?? failure), level: "error" });
+            }
+          }
+        } else if (error instanceof ApiError && !RETRYABLE.has(error.code)) await this.undelivered(trigger.id, firing, runId, conversation, error);
         throw error;
       }
     }

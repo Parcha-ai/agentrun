@@ -5,6 +5,7 @@
 // A server with no hook delivers as before.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -613,4 +614,109 @@ test("a host's delivery of a conversation's event that names expect_mode steer n
   assert.equal(followed.status, 202, JSON.stringify(followed.body));
   const after = await follow(api, runId, ["completed"], { done: (rows) => saying(rows, "And the rollback?").length > 0 });
   assert.equal(saying(after.rows, "And the rollback?").length, 1);
+});
+
+for (const refusal of ["follow_up", "figure", "steer"]) test(`a refused ${refusal} delivery opens exactly one turn thirty minutes later`, { timeout: 120_000 }, async (t) => {
+  await serverStoreOnTarget();
+  const requests = join(await scratch(t), "requests");
+  withEnv(t, { ...SEAL, [REQUESTS_ENV]: requests });
+  const clock = fakeClock(new Date().toISOString());
+  let api;
+  const hook = await hookServer(t, async (res, sent) => {
+    if (sent.kind === "message") return answerJson(res, 202, {});
+    const run = await api("POST", `/agents/${sent.agent_id}/runs`, {
+      input: sent.input, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id },
+    });
+    return answerJson(res, run.status < 300 ? 202 : 500, {});
+  });
+  const faux = new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname;
+  const served = await serve(t, { faux, triggerClock: clock, launchHook: { url: hook.url, secret: mintSecret() } });
+  api = served.api;
+  await made(api, "threads");
+  const release = join(await scratch(t), "release");
+  const trigger = conversational("threads");
+  trigger.target.input.content = `Hold until ${release}.\n`;
+  const { id, signing_secret: signing } = (await api("POST", "/triggers", trigger)).body;
+  const event = async (text, status) => {
+    const sent = await post(served.baseUrl, id, { conversation: THREAD, text }, signing);
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    return firingOnce(api, id, sent.body.key, (f) => f.status === status);
+  };
+  const runId = (await event("Open", "started")).run_id;
+  await until(() => notedRequests(requests).length === 1, 30_000, "the first turn began");
+  const pending = await event("First reply", "sent");
+  const deliver = (key, extra) => api("POST", `/runs/${runId}/messages`, {
+    content: handOf(hook, key).sent.input.content, trigger_firing: { trigger_id: id, firing_id: key }, ...extra,
+  });
+  const refuse = async () => {
+    const result = await deliver(pending.key, refusal === "figure" ? { max_turn_cost_usd: 0.1 } : { expect_mode: refusal });
+    if (refusal === "figure") assert.deepEqual([result.status, result.body.error?.fields[0].field], [422, "max_turn_cost_usd"], JSON.stringify(result.body));
+    else assert.deepEqual([result.status, result.body.error?.details.reason], [412, "mode_not_expected"], JSON.stringify(result.body));
+  };
+  try {
+    if (refusal !== "steer") await refuse();
+  } finally {
+    await writeFile(release, "");
+  }
+  await follow(api, runId, ["completed"]);
+  if (refusal === "steer") {
+    await refuse();
+    const later = await event("Second reply", "sent");
+    assert.equal((await deliver(later.key)).status, 202);
+    const first = await follow(api, runId, ["completed"], { done: (rows) => saying(rows, "Second reply").length === 1 });
+    assert.equal(saying(first.rows, "First reply").length, 0);
+  }
+  const before = notedRequests(requests).length;
+  clock.to(new Date(clock.now() + 30 * 60_000).toISOString());
+  const answer = await deliver(pending.key, { expect_mode: "follow_up" });
+  assert.equal(answer.status, 202, JSON.stringify(answer.body));
+  const after = await follow(api, runId, ["completed"], { done: (rows) => saying(rows, "First reply").length > 0 });
+  assert.equal(saying(after.rows, "First reply").length, 1);
+  assert.equal(notedRequests(requests).length, before + 1);
+});
+
+test("a delivery that lands before a refused message's deadline write wins and replays", async (t) => {
+  await serverStoreOnTarget();
+  withEnv(t, SEAL);
+  const hook = await hookServer(t, (res) => answerJson(res, 202, {}));
+  let land;
+  const served = await serve(t, {
+    runner: false, launchHook: { url: hook.url, secret: mintSecret() },
+    openStore: async (options) => {
+      const store = await openStore(options);
+      const settle = store.triggers.settle.bind(store.triggers);
+      store.triggers.settle = async (id, key, change, streak) => {
+        if (change.startByWas !== undefined && change.runId) await land();
+        return settle(id, key, change, streak);
+      };
+      return store;
+    },
+  });
+  const { api, store } = served;
+  await made(api, "lone");
+  const runId = (await api("POST", "/agents/lone/runs", { input: { content: "Hi." }, max_cost_usd: 0.5 })).body.run_id;
+  const { id, signing_secret } = (await api("POST", "/triggers", { name: "pings", source: { kind: "webhook" }, target: { kind: "message_run", run_id: runId, input: { content: "Ping." } } })).body;
+  const { key } = (await post(served.baseUrl, id, { text: "ping" }, signing_secret)).body;
+  await firingOnce(api, id, key, (f) => f.status === "sent");
+  const deliver = (expect_mode, max_turn_cost_usd) => api("POST", `/runs/${runId}/messages`, {
+    content: "Ping.", trigger_firing: { trigger_id: id, firing_id: key }, expect_mode, max_turn_cost_usd,
+  });
+  const before = await store.triggers.firing(id, key);
+  let failures = 0;
+  land = async () => { failures++; throw new Error("store unavailable"); };
+  const figure = await deliver(undefined, 0.1);
+  assert.deepEqual([figure.status, figure.body.error?.fields[0].field], [422, "max_turn_cost_usd"]);
+  const mode = await deliver("follow_up");
+  assert.deepEqual([mode.status, mode.body.error?.details.reason], [412, "mode_not_expected"]);
+  assert.equal(failures, 2);
+  assert.deepEqual(await store.triggers.firing(id, key), before);
+
+  land = async () => assert.equal((await deliver("steer")).status, 202);
+  assert.equal((await deliver("follow_up")).status, 412);
+  assert.deepEqual((await store.triggers.firing(id, key)).state, { kind: "delivered", runId });
+  const commands = await store.commands(runId, 0);
+  assert.equal(commands.filter((c) => c.body?.message_id === key).length, 1);
+  const again = await deliver("steer");
+  assert.deepEqual([again.status, again.headers.get("idempotent-replayed")], [202, "true"]);
+  assert.deepEqual(await store.commands(runId, 0), commands);
 });
