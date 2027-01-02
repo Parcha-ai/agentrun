@@ -13,7 +13,7 @@ import { readLaunchBody } from "../dist/run-launch.js";
 import { knownWorkerLimits, LEAD_PAUSED, PERSON_STOPPED, startRowId, TEAM_STOPPED } from "../dist/team.js";
 import { endTeam } from "../dist/team-stop.js";
 import { ensureTeamWake, teamWakeGoesOn, teamWakeId, waitingWorkers } from "../dist/team-workers.js";
-import { OFF_BY_PERSON, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
+import { OFF_BY_PERSON, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
 import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
 import { Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
@@ -22,6 +22,7 @@ import { openStore } from "../dist/store/index.js";
 import { endedReason, NEVER_DELIVERED } from "../dist/store/store.js";
 import { waitOverLine, workerWaitsLine } from "../dist/wake-run.js";
 import { fakeDesktopProvider } from "./computer-live-support.mjs";
+import { connect, deliver, fakeGitHub, PUBLIC } from "./github-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { raw, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
@@ -647,6 +648,88 @@ for (const [what, when, said, status, heard] of [
     if (heard) await until(async () => (await news()) > 0, 30_000, "the lead hears of it");
     for (let n = 0; n < 2; n++) await at.tick();
     assert.equal(await news(), heard);
+  });
+}
+
+for (const [what, off, window] of [
+  ["a person turns it off", async (at, wake) => assert.equal((await at.api("PATCH", `/triggers/${wake.id}`, { enabled: false })).status, 200)],
+  // A wake of one time is off once its time came: the lead hears once the host may no longer bring it.
+  ["its agent is archived", async (at) => assert.equal((await at.api("POST", "/agents/w1/archive")).status, 200), LAUNCH_HOOK_LATE_START_MS + 60_000],
+]) {
+  test(`a worker asleep on a wake that its host has, and ${what}: its lead is told once that it ended`, { timeout: 200_000 }, async (t) => {
+    const at = await hosted(t, { tools: ["wake"] });
+    const a = await at.worker("a", `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", in_s: 60 }]])}`);
+    await follow(at.api, a, ["completed"], { deadlineMs: 60_000 });
+    const news = async (worker) => (await at.store.triggers.firings(teamWakeId(at.lead))).filter(({ attrs }) => attrs?.worker === worker).length;
+    const wake = (await at.store.triggers.list("w1")).find(({ target }) => target.wake && target.run_id === a);
+    await until(async () => (await at.tick(61_000), (await at.store.triggers.wakesAtHost(a)).length > 0), 60_000, "its host has the wake");
+    // A later worker's end told: the server has read this one's end, with its wake as it stood.
+    await follow(at.api, await at.worker("b"), ["completed"], { deadlineMs: 60_000 });
+    await until(async () => (await at.tick(), (await news("b")) > 0), 60_000, "the lead hears of a later one");
+    assert.equal(await news("a"), 0, "it sleeps");
+    await off(at, wake);
+    await until(async () => (window && (await at.tick(window)), (await news("a")) > 0), 30_000, "the lead hears of it");
+    for (let n = 0; n < 2; n++) await at.tick();
+    assert.equal(await news("a"), 1);
+  });
+}
+
+for (const held of ["is due", "is with its host"]) {
+  test(`news of a pull request ${held} as its connection goes: the host may deliver it no more, so the lead hears of the end at once, once; a turn after the wake is on again ends anew`, { timeout: 280_000 }, async (t) => {
+    const github = await fakeGitHub(t);
+    const at = await hosted(t, { tools: ["wake"], workspace: false, serves: { publicUrl: PUBLIC, githubApi: github.url } });
+    await connect(at.server);
+    const send = async (event, payload) => assert.ok((await deliver(at.server.baseUrl, github.app.webhook_secret, event, payload)).status < 300);
+    const installation = (action) => send("installation", { action, installation: { id: 777, account: { login: "acme" }, app_id: 4242 } });
+    const news = async (worker) => (await at.store.triggers.firings(teamWakeId(at.lead))).filter(({ attrs }) => attrs?.worker === worker || attrs?.workers?.includes(worker)).length;
+    const asleep = async (name, number) => {
+      const run = await at.worker(name, `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", pull_request: { repository: "acme/widgets", number } }]])}`);
+      await follow(at.api, run, ["completed"], { deadlineMs: 60_000 });
+      return { name, run, number, wake: (await at.store.triggers.list("w1")).find(({ target }) => target.wake && target.run_id === run) };
+    };
+    const [a, c] = [await asleep("a", 12), await asleep("c", 13)];
+    // A later worker's end told: the server has read these two ends, with their wakes as they stood.
+    await follow(at.api, await at.worker("b"), ["completed"], { deadlineMs: 60_000 });
+    await until(async () => (await at.tick(), (await news("b")) > 0), 60_000, "the lead hears of a later one");
+    for (const { number } of [a, c]) {
+      const page = `https://github.com/acme/widgets/pull/${number}`;
+      await send("pull_request_review", { action: "submitted", repository: { full_name: "acme/widgets" }, installation: { id: 777 }, sender: { login: "ada" }, pull_request: { number, html_url: page, head: { sha: "a".repeat(40) } }, review: { id: number, state: "approved", html_url: `${page}#pullrequestreview-1`, author_association: "MEMBER", user: { login: "ada", type: "User" } } });
+    }
+    const firing = async ({ wake }) => (await at.store.triggers.firings(wake.id))[0];
+    const handed = ({ wake }) => at.hook.got.map((one) => one.sent).find((one) => one.trigger_id === wake.id && one.kind === "message");
+    const atHost = async ({ run }) => (await at.store.triggers.wakesAtHost(run)).length;
+    await until(async () => (await firing(a))?.status && (await firing(c))?.status, 30_000, "both have news");
+    if (held === "is with its host") await until(async () => (await at.tick(61_000), (await atHost(a)) && (await atHost(c))), 60_000, "their host has both");
+    assert.deepEqual([await news("a"), await news("c"), await atHost(a) > 0], [0, 0, held === "is with its host"], "each waits for its turn");
+    github.installations.delete(777);
+    await installation("deleted");
+    // No clock moves: no firing is dropped, and neither has had a turn.
+    await until(async () => (await news("a")) > 0 && (await news("c")) > 0, 30_000, "the lead hears of both at once");
+    assert.deepEqual([await news("a"), await news("c"), (await firing(a)).status === "skipped"], [1, 1, false]);
+    if (held === "is with its host") {
+      const refused = await at.take(handed(a));
+      assert.match(refused.body.error?.message ?? "", /its wake is over: nothing is delivered for it/);
+    }
+
+    github.installations.set(777, { account: "acme", suspended_at: null });
+    await installation("created");
+    assert.equal((await at.api("PATCH", `/triggers/${c.wake.id}`, { enabled: true })).status, 200);
+    if (held === "is due") await until(async () => (await at.tick(61_000), handed(c)), 60_000, "its host is handed the news");
+    const taken = await at.take(handed(c));
+    assert.equal(taken.status, 202, JSON.stringify(taken.body));
+    await follow(at.api, c.run, ["completed"], { deadlineMs: 60_000, done: (rows) => rows.filter(isMessageRow).length > 0 });
+    assert.equal((await at.api("PATCH", `/triggers/${c.wake.id}`, { enabled: false })).status, 200);
+    await until(async () => (await at.tick(), (await news("c")) > 1), 60_000, "the lead hears of the new end");
+    assert.equal(await news("c"), 2);
+
+    // One piece of news written for the lead is one row of its team's wake: of a's end, of b's, and of c's two.
+    const written = async () => (await at.store.triggers.firings(teamWakeId(at.lead))).map(({ key }) => key).sort();
+    const before = await written();
+    assert.equal(before.length, 4);
+    await until(async () => (await at.tick(2 * 24 * 60 * 60_000), (await firing(a)).status === "skipped"), 60_000, "a's pull request news is dropped");
+    assert.equal((await firing(a)).reason, WAKE_KEPT_TOO_LONG);
+    for (let n = 0; n < 2; n++) await at.tick();
+    assert.deepEqual(await written(), before, "not again as the firing is dropped");
   });
 }
 

@@ -804,6 +804,7 @@ export class Triggers {
     }
     if (on.length) await this.arm();
     await this.offThere(on);
+    await this.wakesOff(on);
     return on.length;
   }
 
@@ -820,7 +821,9 @@ export class Triggers {
     }
     for (const t of off) this.deps.say({ condition: "trigger_agent_archived", trigger: t.id, agent: agentId });
     if (off.length) await this.arm();
-    await this.offThere((await Promise.all(off.map((t) => this.find(t.id)))).filter((t): t is Trigger => t !== undefined));
+    const rows = (await Promise.all(off.map((t) => this.find(t.id)))).filter((t): t is Trigger => t !== undefined);
+    await this.offThere(rows);
+    await this.wakesOff(rows);
     return off;
   }
 
@@ -1054,7 +1057,7 @@ export class Triggers {
       if (Date.parse(marker) < wake.createdAt) return;
       // A run that only sleeps on a wake of its own has not ended.
       if (news.status === "completed" && this.store.settings && await commandState(this.store.settings, news.run_id)) return;
-      if (news.status === "completed" && (await wakeStands(this.store, { runId: news.run_id, agentId: news.agent_id }, this.clock.now()))) return;
+      if (news.status === "completed" && ((await wakeStands(this.store, { runId: news.run_id, agentId: news.agent_id }, this.clock.now())) || (await this.wakeToCome(news.run_id, news.agent_id)))) return;
     }
     // An end of a run its cap stopped says so, so it is not read as a new failure.
     const capped = waits === undefined && overCapMessage((await this.store.runs.get(news.run_id))?.summary ?? null) !== undefined;
@@ -1304,10 +1307,13 @@ export class Triggers {
     }
     if (!row) throw new ApiError("not_found", `no trigger ${id}`);
     // A wake turned off wakes nobody, and a worker's start starts none: not with a time that came before and still waits.
-    if ((wake || teamOf(was.target)) && body.enabled === false) await this.dropDue(id, wake ? WAKE_TURNED_OFF : START_TURNED_OFF);
+    let dropped = 0;
+    if ((wake || teamOf(was.target)) && body.enabled === false) dropped = await this.dropDue(id, wake ? WAKE_TURNED_OFF : START_TURNED_OFF);
     // Any other trigger's due firings stay: each is marked, and unmarked when turned on again, for drive to read at the
     // turn of one that waits for its host.
     else if (typeof body.enabled === "boolean") await this.markOff(id, !body.enabled);
+    // News only where this edit ended a wait: a wake that was off already, with nothing left to bring, changes nothing.
+    if (wake && body.enabled === false && (trigger.enabled || dropped > 0)) await this.wakesOff([was]);
     // Moved to another agent, its conversations were forgotten in the store's same write (Triggers.update): its next
     // event that opens starts a run of the agent it moved to.
     // Turned on again, a polled source forgets its cursor and last check, so its first poll watches from now, and is
@@ -1445,20 +1451,43 @@ export class Triggers {
     }));
   }
 
+  /** Some of `triggers` are wakes, just written off: each run that waited on one, once, is told to the run that waits for it
+   *  if it waits on no wake now (sleptOut). */
+  private async wakesOff(triggers: readonly Pick<Trigger, "agentId" | "target">[]): Promise<void> {
+    const runs = new Map(triggers.flatMap(({ agentId, target }) => (wakeOf(target) ? [[(target as { run_id: string }).run_id, agentId] as const] : [])));
+    for (const [runId, agentId] of runs) await this.sleptOut(agentId, runId);
+  }
+
+  /** Whether a wake of run `runId` that went with its connection or its source has a firing still to reach the run: that
+   *  one wakes it all the same (wakeRun), so the run has not ended. Behind a launch hook none does: no delivery of a wake
+   *  that is off is taken (handedMessage). */
+  private async wakeToCome(runId: string, agentId: string): Promise<boolean> {
+    if (this.deps.launchHook) return false;
+    const gone = new Set((await this.store.triggers.list(agentId))
+      .filter((row) => wakeOf(row.target) && (row.target as { run_id: string }).run_id === runId && (offReason(row.disabled) === "connection_lost" || offReason(row.disabled) === "source_unreadable"))
+      .map((row) => row.id));
+    if (gone.size === 0) return false;
+    for (const id of gone) if ((await this.store.triggers.pending(id)).some((firing) => firing.status === "due")) return true;
+    return false;
+  }
+
   /** A wake of run `runId` was taken away with no turn: a run that had ended but for it has ended now, and the run that
    *  waits for it is told, since no change of the run will. */
   private async sleptOut(agentId: string, runId: string): Promise<void> {
-    const run = await this.store.runs.get(runId);
-    // One whose turn broke off waits for its person now. A cancelled one has ended, and is told as that.
-    const brokeOff = run?.state === "stopped" && run.outcome === "stopped" && ((await newestRootEntryOf(this.store.readJournal(runId), [KINDS.end], BACKGROUND_CONTEXT))?.data as EndData | undefined)?.brokeOff === true;
-    if (!run || (run.state !== "ended" && !brokeOff)) return;
-    const wake = await this.starterWake(runId);
-    if (!wake) return;
-    // Under the mark every other telling of this end has (held-waits.ts, run-notices.ts tellEnd), one after a restart too: the
-    // lead hears of it once. Now's where the end is from before the lead's wake was set again: it is news all the same.
-    const marker = run.endedAt === null || (!brokeOff && run.endedAt < wake.createdAt) ? new Date().toISOString() : brokeOff ? stopMarkerOf(run.endedAt) : new Date(run.endedAt).toISOString();
-    await this.ranNews({ run_id: runId, agent_id: agentId, agent_name: "", status: brokeOff ? "input_required" : (run.outcome ?? "completed"), title: "" }, marker, brokeOff ? "stopped" : undefined)
-      .catch((error: Error) => this.deps.say({ condition: "triggers_unwritable", run: runId, error: error.message, level: "warn" }));
+    try {
+      const run = await this.store.runs.get(runId);
+      // One whose turn broke off waits for its person now. A cancelled one has ended, and is told as that.
+      const brokeOff = run?.state === "stopped" && run.outcome === "stopped" && ((await newestRootEntryOf(this.store.readJournal(runId), [KINDS.end], BACKGROUND_CONTEXT))?.data as EndData | undefined)?.brokeOff === true;
+      if (!run || (run.state !== "ended" && !brokeOff)) return;
+      const wake = await this.starterWake(runId);
+      if (!wake) return;
+      // Under the mark every other telling of this end has (held-waits.ts, run-notices.ts tellEnd), one after a restart too: the
+      // lead hears of it once. Now's where the end is from before the lead's wake was set again: it is news all the same.
+      const marker = run.endedAt === null || (!brokeOff && run.endedAt < wake.createdAt) ? new Date().toISOString() : brokeOff ? stopMarkerOf(run.endedAt) : new Date(run.endedAt).toISOString();
+      await this.ranNews({ run_id: runId, agent_id: agentId, agent_name: "", status: brokeOff ? "input_required" : (run.outcome ?? "completed"), title: "" }, marker, brokeOff ? "stopped" : undefined);
+    } catch (error) {
+      this.deps.say({ condition: "triggers_unwritable", run: runId, error: String((error as Error)?.message ?? error), level: "warn" });
+    }
   }
 
   /** The wakes of run `runId`, deleted with it: the removed ones too, whose reasons are the run's own words. */
@@ -1763,6 +1792,7 @@ export class Triggers {
     }
     // Beside the tick, which holds the timer (ticking): a slow sender never holds the other triggers.
     void this.offThere(triggers);
+    await this.wakesOff(triggers);
   }
 
   /** Records `trigger`'s firings up to now and moves its next time on from the last nominal one, in one write. Of the
@@ -2009,7 +2039,11 @@ export class Triggers {
       if (this.closed) return;
       // A host start since the reads above owns the firing: still writing here, or done (past due, so the store refuses a due event).
       if (this.starting.has(key)) return;
-      if (archived) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: archived }));
+      if (archived) {
+        await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: archived });
+        // A wake of one time was off already as its agent was archived, so the archive told nothing of it.
+        return this.wakesOff([trigger]);
+      }
       if (trigger.closed !== undefined) return this.endClosed(triggerId, firing, trigger.closed);
       // One that waits because its host asked for a moment can wait an hour: a person who turned its trigger off meanwhile
       // has nothing start by it. The mark is read again, as it may have been written since the firing was.

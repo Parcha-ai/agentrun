@@ -14,15 +14,16 @@ import { calls as vendorCalls } from "./fixtures/faux-vendor-api.mjs";
 import { pointerHash, savedSignIns, saveSignIn } from "../dist/sign-ins-store.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
-import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
+import { OFF_BY_PERSON, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
 import { fromAgent, startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
-import { teamWakeId } from "../dist/team-workers.js";
+import { ensureTeamWake, teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { sourceSnapshotsFolder } from "../dist/workspace/paths.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { fakeDesktopProvider } from "./computer-live-support.mjs";
+import { connect, deliver, fakeGitHub, PUBLIC } from "./github-support.mjs";
 import { agentOf, box } from "./revision-move-support.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { personText } from "./fixtures/faux-model.mjs";
@@ -87,6 +88,7 @@ async function teamed(t, { env = {}, options: more = {}, agents: own = {} } = {}
   const one = {
     api, lead, start, is, tick, dir, clock, sealKey,
     store: () => server.store,
+    get server() { return server; },
     workers,
     /** The tool, called for run `run` as its runner calls it. */
     call: async (args, { run = lead, cap, money = { ...(cap ? { most: cap } : {}), rate: 1 }, callId = randomBytes(8).toString("hex"), deps = {} } = {}) => {
@@ -513,6 +515,211 @@ test("a worker whose turn broke off sleeps while a wake of its own is to open it
   await until(async () => (await one.tick(), (await told(last)) > 0), 60_000, "the lead hears of one more");
   for (let n = 0; n < 2; n++) await one.tick();
   assert.equal(await told(run), 1, "once, over a restart");
+});
+
+/** A call of the wake tool that sets `when`; a time far off where none is given. */
+const setWake = (when = { in_s: 36_000 }) => ["wake", { action: "set", reason: "Look again.", ...when }];
+const onPull = (number) => setWake({ pull_request: { repository: "acme/widgets", number } });
+/** Worker `name`, whose turn completed with the wakes `wakes` set: its run. */
+const asleep = async (one, name, wakes = [setWake()], from = {}) => {
+  const run = await one.worker(name, calls(wakes), from);
+  await one.is(run);
+  return run;
+};
+/** The wakes of worker run `run`, of agent `agentId`. */
+const wakesOn = async (one, run, agentId = "w1") => (await one.store().triggers.list(agentId)).filter(({ target }) => target.wake && target.run_id === run);
+const turnedOff = async (one, wake) => assert.equal((await one.api("PATCH", `/triggers/${wake.id}`, { enabled: false })).status, 200);
+const archived = async (one, agentId = "w1") => assert.equal((await one.api("POST", `/agents/${agentId}/archive`)).status, 200);
+/** How often lead `lead` was told that run `run` ended. */
+const endsTold = async (one, run, lead = one.lead) => (await one.messages(lead)).join("\n").split(`Run ${run} ended`).length - 1;
+/** Lead `lead` heard of `run`'s end: `times` in all, and no more after a few more looks. */
+const hears = async (one, run, times = 1, lead = one.lead) => {
+  await until(async () => (await one.tick(), (await endsTold(one, run, lead)) >= times), 60_000, "the lead hears of it");
+  for (let n = 0; n < 2; n++) await one.tick();
+  await one.is(lead);
+  assert.equal(await endsTold(one, run, lead), times);
+};
+/** A later worker's end told to the lead: the server has read every end before it, with the wakes as they stood. */
+const endsRead = async (one) => {
+  const later = await one.worker("later", "Hello.", { agentId: "w2" });
+  await until(async () => (await one.tick(), (await endsTold(one, later)) > 0), 60_000, "the lead hears of a later one");
+  await one.is(one.lead);
+};
+/** The news written for lead `lead` by its team's wake, whether told yet or not. */
+const newsFor = async (one, lead = one.lead) => (await one.store().triggers.firings(teamWakeId(lead))).length;
+
+/** A team on a server with a GitHub App connected, whose workers can wait for a pull request. `gone`: the App's
+ *  installation deleted on GitHub, which turns every github trigger off. */
+async function teamedOnGitHub(t, more = {}) {
+  const github = await fakeGitHub(t);
+  const lines = [];
+  const one = await teamed(t, { options: { publicUrl: PUBLIC, githubApi: github.url, log: (line) => lines.push(line), ...more } });
+  await connect(one.server);
+  const send = async (event, payload) => {
+    const answer = await deliver(one.server.baseUrl, github.app.webhook_secret, event, payload);
+    assert.ok(answer.status < 300, answer.body_text?.toString());
+  };
+  const gone = async () => {
+    github.installations.delete(777);
+    await send("installation", { action: "deleted", installation: { id: 777, account: { login: "acme" }, app_id: 4242 } });
+  };
+  return { one, lines, send, gone };
+}
+
+test("a worker's wake that a person turns off ends it for its lead, which hears of that once, over a restart too; turned on again, its next end is news", { timeout: 280_000 }, async (t) => {
+  const one = await teamed(t);
+  const run = await asleep(one, "a");
+  const [wake] = await wakesOn(one, run);
+  await endsRead(one);
+  assert.equal(await endsTold(one, run), 0, "it sleeps");
+  await turnedOff(one, wake);
+  await hears(one, run);
+  await one.restart();
+  const other = await one.worker("b");
+  await hears(one, other);
+  assert.equal(await endsTold(one, run), 1, "once, over a restart");
+  assert.equal((await one.api("PATCH", `/triggers/${wake.id}`, { enabled: true })).status, 200);
+  const at = (await one.store().triggers.get(wake.id)).nextAt + 1_000;
+  await armed(one.clock, at, 30_000);
+  one.clock.to(new Date(at).toISOString());
+  await hears(one, run, 2);
+});
+
+test("a worker whose agent is archived waits on no wake: its lead hears once that it ended", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const run = await asleep(one, "a", [setWake(), setWake({ in_s: 40_000 })]);
+  await endsRead(one);
+  assert.equal(await endsTold(one, run), 0, "it sleeps");
+  await archived(one);
+  await hears(one, run);
+});
+
+test("a wake of one time is due as its worker's agent is archived: the lead hears once, as the firing is skipped", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const run = await asleep(one, "a");
+  const [wake] = await wakesOn(one, run);
+  await endsRead(one);
+  const { triggers } = one.store();
+  // As its time came: the wake off, its firing due and gathering.
+  await triggers.record(wake.id, [{ key: "fir_due", by: "schedule", nominalAt: Math.floor(Date.now() / 1000) * 1000, status: "due" }]);
+  await triggers.settle(wake.id, "fir_due", { retryAt: Math.max(one.clock.now(), Date.now()) + 20_000 });
+  await triggers.update(wake.id, { enabled: false, nextAt: null });
+  await archived(one);
+  await hears(one, run);
+  assert.equal((await triggers.firing(wake.id, "fir_due")).status, "skipped");
+});
+
+test("a worker with two wakes, one turned off, still waits; once the other is off too its lead hears once that it ended", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const run = await asleep(one, "a", [setWake(), setWake({ in_s: 40_000 })]);
+  const [first, second] = await wakesOn(one, run);
+  await turnedOff(one, first);
+  await endsRead(one);
+  assert.equal(await endsTold(one, run), 0, "it waits on the other");
+  await turnedOff(one, second);
+  await hears(one, run);
+});
+
+test("a worker whose wake's source no longer reads waits on none: its lead hears once that it ended", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const run = await asleep(one, "a");
+  const [wake] = await wakesOn(one, run);
+  await endsRead(one);
+  await one.store().triggers.update(wake.id, { source: { kind: "schedule", cron: "no longer a cron line", timezone: "UTC" }, nextAt: one.clock.now() });
+  await hears(one, run);
+  assert.equal((await one.store().triggers.get(wake.id)).disabled.reason, "source_unreadable");
+});
+
+test("a worker whose wake's connection goes waits on none: its lead hears once that it ended", { timeout: 240_000 }, async (t) => {
+  const { one, gone } = await teamedOnGitHub(t);
+  const run = await asleep(one, "a", [onPull(12)]);
+  await endsRead(one);
+  assert.equal(await endsTold(one, run), 0, "it sleeps");
+  await gone();
+  await hears(one, run);
+});
+
+test("news of a pull request that came before the connection went still wakes the worker, and its lead hears once, after that turn, over a restart too", { timeout: 280_000 }, async (t) => {
+  const { one, send, gone } = await teamedOnGitHub(t);
+  const run = await asleep(one, "a", [onPull(12)]);
+  await endsRead(one);
+  const page = "https://github.com/acme/widgets/pull/12";
+  await send("pull_request_review", { action: "submitted", repository: { full_name: "acme/widgets" }, installation: { id: 777 }, sender: { login: "ada" }, pull_request: { number: 12, html_url: page, head: { sha: "a".repeat(40) } }, review: { id: 1, state: "approved", html_url: `${page}#pullrequestreview-1`, author_association: "MEMBER", user: { login: "ada", type: "User" } } });
+  await gone();
+  assert.equal(await endsTold(one, run), 0, "its turn is still to come");
+  // A server that starts reads every ended run again.
+  await one.restart();
+  await sleep(2_000);
+  assert.equal(await newsFor(one), 1, "the later one alone: its turn is still to come after a restart");
+  await hears(one, run);
+  assert.equal((await one.messages(run)).length, 2, "it had its turn");
+});
+
+test("the connection of three workers goes at once and telling of one fails: the lead hears of the other two, each once", { timeout: 280_000 }, async (t) => {
+  let engine;
+  const { one, lines, gone } = await teamedOnGitHub(t, { openStore: async (options) => (engine = await openStore(options)) });
+  const runs = [];
+  for (const [i, name] of ["a", "b", "c"].entries()) runs.push(await asleep(one, name, [onPull(12 + i)]));
+  await endsRead(one);
+  // The store the server's engine holds, not the test's own.
+  const { runs: rows } = engine;
+  const get = rows.get.bind(rows);
+  let failed = false;
+  const broken = t.mock.method(rows, "get", async (id) => {
+    if (id === runs[0] && !failed) {
+      failed = true;
+      throw new Error("the store is away");
+    }
+    return get(id);
+  });
+  await gone();
+  broken.mock.restore();
+  assert.ok(failed, "one telling met the failure");
+  const told = async () => Promise.all(runs.map((run) => endsTold(one, run)));
+  await until(async () => (await one.tick(), (await told()).filter(Boolean).length === 2), 60_000, "the lead hears of two");
+  for (let n = 0; n < 2; n++) await one.tick();
+  assert.deepEqual((await told()).sort(), [0, 1, 1]);
+  assert.ok(lines.some((line) => line.includes("triggers_unwritable") && line.includes("the store is away")), lines.join("\n"));
+});
+
+test("wakes turned off, cut off from their connection and archived write no news to a lead whose team's wake a person turned off, and do not turn it on; another lead hears of its worker", { timeout: 280_000 }, async (t) => {
+  const { one, gone } = await teamedOnGitHub(t);
+  const quiet = await one.start("lead");
+  await one.is(quiet);
+  const from = { run: quiet };
+  const runs = [await asleep(one, "patched", [setWake()], from), await asleep(one, "cut", [onPull(12)], from), await asleep(one, "shelved", [setWake()], from)];
+  const heard = await asleep(one, "heard");
+  await endsRead(one);
+  await turnedOff(one, { id: teamWakeId(quiet) });
+  const off = await one.store().triggers.get(teamWakeId(quiet));
+  await turnedOff(one, (await wakesOn(one, runs[0]))[0]);
+  await gone();
+  await archived(one);
+  await hears(one, heard);
+  const now = await one.store().triggers.get(teamWakeId(quiet));
+  assert.deepEqual([now.enabled, now.disabled, await newsFor(one, quiet)], [false, off.disabled, 0]);
+  for (const run of runs) assert.equal(await endsTold(one, run, quiet), 0);
+});
+
+test("an edit tells a lead only where it turned a wake off: a wake that was off already tells nothing, however often the edit is sent", { timeout: 280_000 }, async (t) => {
+  const one = await teamed(t);
+  const runs = [await asleep(one, "a"), await asleep(one, "b")];
+  const [off, on] = [(await wakesOn(one, runs[0]))[0], (await wakesOn(one, runs[1]))[0]];
+  await endsRead(one);
+  const { triggers } = one.store();
+  assert.ok(await triggers.update(off.id, { enabled: false, nextAt: null, disabled: { at: new Date().toISOString(), reason: OFF_BY_PERSON } }));
+  // The lead's wake set again: both ends came before it.
+  await triggers.remove(teamWakeId(one.lead));
+  await sleep(5);
+  await ensureTeamWake(one.store(), { runId: one.lead, agentId: "lead" });
+  for (let n = 0; n < 2; n++) await turnedOff(one, off);
+  assert.equal(await newsFor(one), 0, "it was off already");
+  await turnedOff(one, on);
+  await hears(one, runs[1]);
+  await turnedOff(one, on);
+  for (let n = 0; n < 2; n++) await one.tick();
+  await one.is(one.lead);
+  assert.deepEqual([await endsTold(one, runs[1]), await endsTold(one, runs[0]), await newsFor(one)], [1, 0, 1]);
 });
 
 for (const stopped of [false, true]) test(`a lead whose turn broke off ${stopped ? "and that a person stopped then is opened by no news of its worker" : "is opened by its worker's end, once"}`, { timeout: 240_000 }, async (t) => {
