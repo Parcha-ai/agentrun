@@ -97,7 +97,7 @@ export function WebhookPage({ v2 }: { v2: Client }) {
         <div className={settingsIntroClass}>
           <p className="caps text-label text-muted-foreground">Settings</p>
           <h1 className="mt-1 text-2xl font-semibold">Webhook</h1>
-          <p className="mt-2 text-lead text-muted-foreground">One URL this server POSTs to when a run needs its person (`run.needs_input`) and when it ends (`run.ended`), signed by the Standard Webhooks spec, so a receiver checks each message with any of that spec's libraries.</p>
+          <p className="mt-2 text-lead text-muted-foreground">One URL this server POSTs to when a run needs its person (<span className="font-mono">run.needs_input</span>) and when it ends (<span className="font-mono">run.ended</span>), signed by the Standard Webhooks spec, so a receiver checks each message with any of that spec's libraries.</p>
         </div>
         <div className={settingsBodyClass}>
           {problem && <RunError error={problem.error} title={problem.title} />}
@@ -168,9 +168,9 @@ export function WebhookPage({ v2 }: { v2: Client }) {
                 <ul className="border">
                   {attempts.map((a, i) => (
                     <li key={`${a.webhook_id}:${a.at}:${i}`} className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b px-4 py-3 text-body last:border-b-0">
-                      <span className="w-[170px] shrink-0 text-muted-foreground">{when(a.at)}</span>
-                      <span className="w-[130px] shrink-0 font-mono">{a.type}</span>
-                      <span className={a.error ? "min-w-0 flex-1 font-mono text-destructive-text" : "min-w-0 flex-1 font-mono"}>{outcome(a)}</span>
+                      <span className="shrink-0 text-muted-foreground sm:w-[170px]">{when(a.at)}</span>
+                      <span className="shrink-0 font-mono sm:w-[130px]">{a.type}</span>
+                      <span className={a.error ? "min-w-0 flex-1 basis-60 break-words font-mono text-destructive-text" : "min-w-0 flex-1 basis-60 break-words font-mono"}>{outcome(a)}</span>
                       {a.redelivery && <Chip>redelivery</Chip>}
                       <span className="font-mono text-small text-muted-foreground" title={a.webhook_id}>{a.webhook_id.slice(0, 12)}…</span>
                       {on && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => act("The message was not sent again", () => v2.redeliverWebhook(a.webhook_id))}>Redeliver</Button>}
