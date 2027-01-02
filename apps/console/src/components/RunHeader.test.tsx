@@ -1,6 +1,7 @@
-import { createElement } from "react";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { RunHeader } from "./RunHeader";
 import type { Cost, Run } from "@/lib/v2";
 
@@ -100,5 +101,45 @@ describe.each([false, true])("completed run header, embedded %s", (embedded) => 
     expect(chips).toHaveLength(source === "run" || source === undefined ? 1 : 0);
     for (const chip of chips) expect(chip.closest("a")).toBeNull();
     if (source === null) expect(host.textContent).not.toContain("Agent archived");
+  });
+});
+
+describe("what the questions before Stop team and Remove wake say of writing", () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  let root: ReturnType<typeof createRoot> | undefined;
+  afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ""; });
+
+  const ARCHIVED = "2026-10-31T06:00:00Z";
+  const wake = { trigger_id: "t1", why: "Look again", at: "2036-11-18T06:02:03Z" };
+  /** The words of the question `button` asks on the header of a run that differs by `over`. */
+  const question = (button: "Stop team" | "Remove wake", over: Partial<Run>) => {
+    const run = { ...runWith({ usd: null, basis: "estimate", charge_state: null, cap_usd: null }), ...over } as Run;
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(<RunHeader run={run} agentName="Calc" team={button === "Stop team" ? { open: true } : undefined} actions={{ onStop() {}, onRemoveWake() {} }} />));
+    act(() => [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === button)!.click());
+    return document.querySelector('[role="dialog"] p, [role="alertdialog"] p, [role="dialog"], [role="alertdialog"]')!.textContent;
+  };
+  const STOPS = "The lead and all its workers stop, and none of them wakes by itself any more.";
+  const REMOVES = "The run won't wake itself for this any more.";
+  const atWork = { status: "working", state: "working", ended_at: null } as const;
+
+  it.each([
+    ["an ordinary run at work", atWork, `${STOPS} You can still write to the lead.`],
+    ["an archived run at work", { ...atWork, archived_at: ARCHIVED }, STOPS],
+    ["a run at work that waits on a spent model key", { ...atWork, on_model_key_spent: "wait" }, STOPS],
+  ] as const)("Stop team, %s", (_, over, words) => {
+    expect(question("Stop team", over)).toContain(words);
+    if (words === STOPS) expect(document.body.textContent).not.toContain("You can still write");
+  });
+
+  it.each([
+    ["an ordinary resting run", {}, `${REMOVES} You can still write to it.`],
+    ["an archived run", { archived_at: ARCHIVED }, REMOVES],
+    ["a resting run that waits on a spent model key", { on_model_key_spent: "wait" }, REMOVES],
+    ["a failed run that the wake opens again", { status: "failed", error: { code: "harness_error", message: "The model stopped." } }, REMOVES],
+  ] as const)("Remove wake, %s", (_, over, words) => {
+    expect(question("Remove wake", { ...over, wake } as Partial<Run>)).toContain(words);
+    if (words === REMOVES) expect(document.body.textContent).not.toContain("You can still write");
   });
 });
