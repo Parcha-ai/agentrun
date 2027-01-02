@@ -4274,7 +4274,7 @@ export async function computerForClaim(
         const lost = keepable;
         if (!lost || lettingGo) return;
         const ref = lost.computer.ref;
-        await noteLost(settings, { agentId, runId: launch.runId, startedAt: launch.startedAt, provider: lost.entry, id: ref.id, since: now(), gone: true });
+        await noteLost(settings, { agentId, runId: launch.runId, startedAt: launch.startedAt, provider: lost.entry, id: ref.id, since: now(), epoch: launch.epoch, gone: true });
         await deps.revokeMount?.().catch(() => undefined);
         (deps.log ?? stderrLog)(`run ${launch.runId}: the shared disk is no longer mounted in its computer ${ref.name}, so it is ended with no save`);
         await lost.provider.release(ref, "delete", { withoutSave: true });

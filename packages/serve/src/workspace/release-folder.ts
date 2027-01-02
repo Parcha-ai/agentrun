@@ -40,7 +40,10 @@ export async function standsUntil(settings: Pick<Settings, "all" | "get">, runId
   if (((await settings.get(atOnceKey(runId))) as { asked?: boolean } | undefined)?.asked === true) return undefined;
   let until: number | undefined;
   for (const { value } of await settings.all({ prefix: ofRun(runId) })) {
-    const deadline = (value as Standing).deadline ?? now + 86_400_000;
+    const row = value as Standing;
+    // One that lost its mount can save nothing: none that stands, as a lost one whose mount is gone.
+    if (row.mountLost) continue;
+    const deadline = row.deadline ?? row.since + 86_400_000;
     if (deadline > now && (until === undefined || deadline > until)) until = deadline;
   }
   for (const { value } of await settings.all({ prefix: LOST_PREFIX })) {
@@ -162,7 +165,7 @@ export function withFolderRelease(provider: ComputerProvider, entry: string, sto
       try {
         if (result.ok || result.error.left || result.error.code === "gone" || result.error.code === "not_found") {
           await foundAgain(store.settings, lostKeyOf(agentId, entry, id), runId, at);
-        } else if (NO_ANSWER.has(result.error.code)) await noteLost(store.settings, { agentId, runId, startedAt, provider: entry, id, since: at });
+        } else if (NO_ANSWER.has(result.error.code)) await noteLost(store.settings, { agentId, runId, startedAt, provider: entry, id, since: at, epoch: owner.epoch ?? (current.runner == null ? current.epoch - 1 : current.epoch) });
       } catch { log(`run ${runId}: its computer that did not answer could not be recorded`); }
     }
     if ((!missed && !saved) || mode === "delete") return result;

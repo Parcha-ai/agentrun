@@ -677,10 +677,12 @@ export function keptMountRevoke(deps: {
   readonly sealKey: Buffer | undefined;
   readonly mountControl?: JanitorDeps["mountControl"];
   readonly log?: (line: string) => void;
+  /** Removes though a computer stands: one this server gave up asking (lostUsersTaker). */
+  readonly gaveUp?: true;
 }, now: () => Promise<number>, secrets?: Set<string>): (runId: string, kept: Pick<Kept, "epoch" | "until" | "disk" | "region">, signal?: AbortSignal) => Promise<void> {
   return async (runId, kept, signal) => {
     // A computer that stands for a failed save keeps its disk user for the next try, at most until its deadline.
-    const stands = kept.disk === undefined ? undefined : await standsUntil(deps.settings, runId, await now());
+    const stands = deps.gaveUp || kept.disk === undefined ? undefined : await standsUntil(deps.settings, runId, await now());
     if (stands !== undefined) return leaveMountRevokeWhileStands(deps.settings, runId, { epoch: kept.epoch, disk: kept.disk!, ...(kept.region ? { region: kept.region } : {}), until: stands });
     const { disk } = kept;
     if (disk === undefined) {
@@ -704,6 +706,12 @@ export function keptMountRevoke(deps: {
     }
   };
 }
+
+/** The lost sweep's takeUsers: the run's disk users up to the epoch removed and read back, whatever stands. No time is
+ *  asked of `now` for it: nothing of it is past. */
+export const lostUsersTaker = (deps: Parameters<typeof keptMountRevoke>[0]) =>
+  (runId: string, left: { readonly epoch: number; readonly disk: string; readonly region?: string }): Promise<void> =>
+    keptMountRevoke({ ...deps, verify: true, gaveUp: true }, async () => 0)(runId, { ...left, until: 0 });
 
 /** The provider a kept row names, made with this server's keys; undefined where this server can't make it. */
 export const keptProviders = (deps: Pick<JanitorDeps, "computers" | "env" | "sealKey"> & { readonly store: Pick<Store, "computerLedger" | "sealedKeys"> & Partial<Pick<Store, "settings">> }, secrets?: Set<string>) =>
@@ -983,7 +991,7 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
   // A lost computer holds its agent's runs up, so its end is asked for far more often than the providers are swept.
   let asking: Promise<unknown> | undefined;
   const { store: at } = deps;
-  const askLost = () => at.settings && (asking ??= sweepLostComputers({ store: { ...at, settings: at.settings }, providerOf: keptProviders(deps), server: () => serverIdOf({ settings: at.settings! }), saveMs: SAVE_NOW_MS, log: deps.log })
+  const askLost = () => at.settings && (asking ??= sweepLostComputers({ store: { ...at, settings: at.settings }, providerOf: keptProviders(deps), takeUsers: lostUsersTaker({ settings: at.settings!, sealedKeys: at.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), log: deps.log }), server: () => serverIdOf({ settings: at.settings! }), saveMs: SAVE_NOW_MS, log: deps.log })
     .catch(() => deps.log("the lost computers could not be asked to end: the next pass tries again")).finally(() => void (asking = undefined)));
   const askedLost = setInterval(() => void (cut.signal.aborted || askLost()), LOST_EVERY_MS);
   askedLost.unref();

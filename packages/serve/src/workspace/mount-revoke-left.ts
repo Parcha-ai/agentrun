@@ -94,8 +94,13 @@ export async function leaveMountRevokeAfter(settings: Pick<Settings, "putIfAbsen
 
 /** Puts off run `runId`'s remove while a computer of it stands for its save, which needs the credential: asked at
  *  `left.until`, that computer's deadline, or sooner once none stands (mountRevokesDue). */
-export async function leaveMountRevokeWhileStands(settings: Pick<Settings, "putIfAbsent">, runId: string, left: LeftRevoke): Promise<void> {
-  await settings.putIfAbsent(standsKeyOf(runId, left.epoch), { run: runId, epoch: left.epoch, disk: left.disk, ...(left.region ? { region: left.region } : {}), until: left.until });
+export async function leaveMountRevokeWhileStands(settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf">, runId: string, left: LeftRevoke): Promise<void> {
+  const key = standsKeyOf(runId, left.epoch);
+  const saved = await settings.get(key) ?? await settings.putIfAbsent(key, { run: runId, epoch: left.epoch, disk: left.disk, ...(left.region ? { region: left.region } : {}), until: left.until });
+  // A later time is written over the row, never an earlier one: a pass that is at this row then leaves it (removeIf).
+  if ((leftRevokeOf(saved)?.until ?? left.until) < left.until && !await settings.replaceIf(key, saved, { ...(saved as object), until: left.until })) {
+    throw new Error(`run ${runId}'s put-off mount credential remove changed as it was written`);
+  }
 }
 
 /** No computer of run `runId` stands any longer: what was put off for one is asked at the next pass, from `now` on. */

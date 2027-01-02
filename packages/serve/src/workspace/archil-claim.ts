@@ -41,7 +41,9 @@ export { ARCHIL_API_KEY_ROW, ArchilClaimRefused, type ArchilSettings };
 
 /** The credential's safety net: no longer than its computer can live (COMPUTER_LIFETIME_MS). It's removed at the
  *  computer's release, the run's end, a lost claim and a reclaim; the ttl only ends one whose removal never ran (a
- *  crashed server, or a reclaim's list read that missed it), and by then its only holder, the computer, is gone too. */
+ *  crashed server, or a reclaim's list read that missed it). By then its only holder, the computer, has reached its own
+ *  lifetime's end, which nothing here takes as read: a lost computer's row goes only once it is read back as ended, or
+ *  once its users are read back as gone (lost-sweep.ts). */
 export const MOUNT_TTL_MS = COMPUTER_LIFETIME_MS;
 
 export interface ArchilClaimOptions {

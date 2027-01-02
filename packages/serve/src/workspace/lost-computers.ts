@@ -12,8 +12,9 @@ export const LOST_PREFIX = "lost_computer:";
 const ofAgent = (agentId: string): string => `${LOST_PREFIX}${agentId}:`;
 export const lostKeyOf = (agentId: string, provider: string, id: string): string => `${ofAgent(agentId)}${provider}:${id}`;
 
-/** `gone`: its shared mount is gone, so it is ended with no save. */
-export type Lost = { readonly agentId: string; readonly runId: string; readonly startedAt: number; readonly provider: string; readonly id: string; readonly since: number; readonly gone?: true };
+/** `gone`: its shared mount is gone, so it is ended with no save. `epoch`: its claim's, which its disk user has or an
+ *  earlier one. `unmadeSince`: since when this server can't make its provider (lost-sweep.ts). */
+export type Lost = { readonly agentId: string; readonly runId: string; readonly startedAt: number; readonly provider: string; readonly id: string; readonly since: number; readonly epoch: number; readonly gone?: true; readonly unmadeSince?: number };
 
 export async function noteLost(settings: Pick<Settings, "putIfAbsent">, row: Lost): Promise<void> {
   await settings.putIfAbsent(lostKeyOf(row.agentId, row.provider, row.id), row);

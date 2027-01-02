@@ -6,13 +6,15 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { RUN_LABEL } from "@parcha/agentrun-computer";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { noteOwnRunner } from "../dist/runner/presence.js";
 import { saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
 import { claimKinds } from "../dist/workspace/computer-deps.js";
-import { sweepKeptComputers, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
+import { lostUsersTaker, sweepKeptComputers, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { sweepLostComputers } from "../dist/workspace/lost-sweep.js";
+import { withFolderRelease } from "../dist/workspace/release-folder.js";
 import { serverIdOf } from "../dist/workspace/agent-computer.js";
 import { olderComputerKeyOf } from "../dist/store/older-computer-key.js";
 import { keptKeyOf } from "../dist/workspace/computer-kept.js";
@@ -89,8 +91,12 @@ async function world(t, { agents = ["one", "two"], computer = COMPUTER, layout =
     env: process.env, sealKey: Buffer.from(process.env.AGENTRUN_SEAL_KEY, "base64"), leftStart: {},
   });
   const holds = (computer) => control.accepts(DISK, computer.mount.token);
-  /** The server's pass over the lost computers. */
-  const askLost = () => sweepLostComputers({ store: server.store, providerOf: async () => computers.provider, server: () => serverIdOf(server.store), saveMs: 5_000 });
+  /** The server's pass over the lost computers, `ahead` of the store's clock; `over`: what a row gives in place of it. */
+  const askLost = ({ ahead = 0, clock = () => server.store.sealedKeys.clock(), ...over } = {}) => {
+    const { runs, settings, commands, computerIntervals, sealedKeys } = server.store;
+    const takeUsers = lostUsersTaker?.({ settings, sealedKeys, env: process.env, sealKey: Buffer.from(process.env.AGENTRUN_SEAL_KEY, "base64") });
+    return sweepLostComputers({ store: { runs, settings, commands, computerIntervals, sealedKeys: { ...sealedKeys, clock: async () => (await clock()) + ahead } }, providerOf: async () => computers.provider, takeUsers, server: () => serverIdOf(server.store), saveMs: 5_000, ...over });
+  };
   const lostRows = async () => (await server.store.settings.all({ prefix: "lost_computer:" })).map((row) => row.value);
   return { ...server, disk, computers, lines, told, launchOf, read, turned, start, send, onDisk, sweep, holds, askLost, lostRows };
 }
@@ -892,4 +898,110 @@ test("a program that runs on by itself has ended before the last save begins, an
   await until(() => computer.ended, 120_000, `it is ended\n${at.told()}`);
   assert.deepEqual(atSave.at(-1), [0, true], at.told());
   await until(async () => (await at.sweep(), !at.holds(computer)), 20_000, "and then its user is gone");
+});
+
+const standsRow = async (at) => (await at.store.settings.all({ prefix: "archil_revoke_after:" })).find((one) => one.key.endsWith(":stands"));
+/** The time of the put-off remove is up: the next pass asks it. */
+const timeUp = async (at) => {
+  const { key, value } = await standsRow(at);
+  await at.store.settings.put(key, { ...value, until: Date.now() - 1 });
+};
+
+test("a disk user kept for a computer that stands is not forgotten when its time is up: a later time is written, and the user goes once none stands", async (t) => {
+  const at = await standing(t, { well: false });
+  await timeUp(at);
+  for (const pass of [1, 2]) {
+    await at.sweep();
+    assert.ok((await standsRow(at))?.value.until > Date.now(), `pass ${pass}: the row is there\n${at.told()}`);
+    assert.equal(at.holds(at.computer), true);
+  }
+  // The computer goes: its provider ended it, and the next list of the run's computers reads that.
+  at.computer.ended = true;
+  const [{ value: row }] = await at.store.settings.all({ prefix: `standing_computer:${at.run}:` });
+  await withFolderRelease(at.computers.provider, "daytona", at.store, { runId: at.run, startedAt: row.startedAt }).list({ [RUN_LABEL]: at.run }, { starting: true });
+  await at.sweep();
+  assert.deepEqual([at.holds(at.computer), await standsRow(at)], [false, undefined], at.told());
+});
+
+for (const mountLost of [true, false]) {
+  test(`a standing row with no deadline ${mountLost ? "of a computer that lost its mount is none that stands" : "counts from when it began to stand, and no longer than 24 h"}`, async (t) => {
+    const at = await standing(t, { well: false });
+    const [{ key, value }] = await at.store.settings.all({ prefix: `standing_computer:${at.run}:` });
+    const { deadline: _, ...row } = value;
+    await at.store.settings.put(key, { ...row, ...(mountLost ? { mountLost: true } : {}) });
+    await timeUp(at);
+    await at.sweep();
+    assert.equal(at.holds(at.computer), !mountLost, at.told());
+    await at.sweep(86_400_000);
+    assert.equal(at.holds(at.computer), false, "older than 24 h, its user goes at the next pass");
+  });
+}
+
+const AWAY = { providerOf: async () => undefined };
+const MINUTE = 60_000;
+
+test("a lost computer whose provider this server can't make: said once, and after an hour the run's disk users are taken away and read back, its run says files may be missing, and the agent's next run starts", async (t) => {
+  const at = await lost(t);
+  const said = [], away = { ...AWAY, log: (line) => said.push(line) };
+  const next = await at.start("one", { input: doing(bash("echo next")), ...WHOLE });
+  await waiting(at, next);
+  await at.askLost(away);
+  await at.askLost({ ...away, ahead: 59 * MINUTE });
+  assert.deepEqual([(await at.lostRows()).length, at.holds(at.computer)], [1, true], "within the hour nothing is taken");
+  assert.equal(said.length, 1, said.join("\n"));
+  assert.match(said[0], new RegExp(`run ${at.first}\\b.*provider daytona`));
+  await at.askLost({ ...away, ahead: 61 * MINUTE });
+  assert.deepEqual([await at.lostRows(), at.holds(at.computer), at.computer.ended], [[], false, false], `${said.join("\n")}\n${at.told()}`);
+  assert.match((await at.read(at.first)).folder_sync_failed?.message ?? "", /may be missing/);
+  assert.match(answer(await at.turned(next)), /^next$/m);
+});
+
+for (const how of ["is refused", "can't be read back"]) {
+  test(`where the removal of a lost computer's disk users ${how}, its record stays and is tried again`, async (t) => {
+    const at = await lost(t);
+    const control = globalThis.fetch;
+    let removed = false;
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === "DELETE") {
+        if (how === "is refused") return new Response("no", { status: 500 });
+        removed = true;
+      } else if (removed) return new Response("no", { status: 500 });
+      return control(url, init);
+    };
+    await at.askLost(AWAY);
+    await at.askLost({ ...AWAY, ahead: 61 * MINUTE });
+    assert.equal((await at.lostRows()).length, 1, at.told());
+    globalThis.fetch = control;
+    await at.askLost({ ...AWAY, ahead: 62 * MINUTE });
+    assert.deepEqual([await at.lostRows(), at.holds(at.computer)], [[], false], at.told());
+  });
+}
+
+test("a provider made again within the hour: the usual way holds, saved first and then ended, and no disk user is taken away for being away", async (t) => {
+  const at = await lost(t);
+  let taken = 0;
+  const takeUsers = async () => void taken++;
+  await at.askLost({ ...AWAY, takeUsers });
+  await at.askLost({ ahead: 30 * MINUTE, takeUsers });
+  await at.askLost({ ...AWAY, takeUsers, ahead: 61 * MINUTE });
+  assert.deepEqual([(await at.lostRows()).length, taken], [1, 0], "away again, it has an hour of its own");
+  at.answers();
+  await at.askLost({ ahead: 62 * MINUTE, takeUsers });
+  assert.deepEqual([at.computer.ended, await at.lostRows(), taken], [true, [], 0], at.told());
+  assert.equal(at.onDisk(`${agentKey("one")}/late.txt`), "late\n");
+});
+
+test("the lost sweep's times are the store's: with the process's clock an hour off it does the same", async (t) => {
+  const at = await lost(t);
+  const right = Date.now.bind(Date), clock = async () => right();
+  await at.askLost({ ...AWAY, clock });
+  const off = t.mock.method(Date, "now", () => right() + 61 * MINUTE);
+  await at.askLost({ ...AWAY, clock });
+  assert.deepEqual([(await at.lostRows()).length, at.holds(at.computer)], [1, true], "no hour has passed");
+  at.answers();
+  await at.askLost({ clock });
+  off.mock.restore();
+  assert.deepEqual([at.computer.ended, await at.lostRows()], [true, []], at.told());
+  await at.sweep();
+  assert.equal(at.holds(at.computer), false, "its user goes at the next pass, not an hour later");
 });
