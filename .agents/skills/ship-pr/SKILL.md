@@ -163,6 +163,13 @@ it only once the finding is fixed or declined with a reason. A finding the revie
 keeps `Re-review` red until it is fixed, taken back, or its thread is resolved by a person with
 write access; it never takes back a P0.
 
+Our own pull request is one whose author is `claudio-michel[bot]`, `agentrun-bot[bot]` or
+`miguelrios` and which does not come from a fork. On it, the paragraph above holds with these
+differences: the second and every later review is asked of our reviewer, with the same comment after
+each round of fixes. Ask Greptile only when nobody has reviewed the pull request yet after 15 minutes,
+or when its base branch changed since the last review. When the check says `Not reviewed`, ask our
+reviewer once more, then have a person or another agent read the pull request.
+
 An owner can set a higher approval bar for their App author's pull requests in `local.md`: a minimum
 Greptile confidence score for the latest finished review, and findings fixed rather than declined.
 Under that bar, a finding gets a commit and a reply on its thread naming that commit; a thread
