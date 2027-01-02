@@ -365,7 +365,9 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
   if (!device && !hook && !gh && !app && !feed && !mail && !isScheduleTrigger(trigger)) return <NotASchedule />;
   const runs = trigger as Trigger & { target: Extract<Trigger["target"], { kind: "start_run" }> };
   const archived = agent?.archived_at != null;
-  const disabled = disabledWords(trigger, failuresToPause);
+  // One turned off with its agent's archive keeps that reason after the agent is restored.
+  const offWithAgent = trigger.disabled?.reason === "agent_archived" ? trigger.disabled : null;
+  const disabled = offWithAgent && archived ? `Turned off: ${offWithAgent.detail}` : disabledWords(trigger, failuresToPause);
   const archiveNotice = archived && trigger.disabled?.reason !== "agent_archived"
     ? `The agent ${agent.definition.name || agent.agent_id} is archived: unarchive it, then turn the trigger on.`
     : null;
@@ -463,7 +465,7 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
       </div>
       {(disabled || archiveNotice) && (
         <p role="status" data-disabled className="mt-4 border border-warning/50 bg-warning/10 px-3 py-2 text-body text-warning-text">
-          {disabled} {archiveNotice ?? (trigger.disabled?.reason === "source_unreadable" ? (feed ? "Edit its feeds, then Resume." : "Edit its when, then Resume.") : trigger.disabled?.reason === "auto_paused" ? (done && "passed" in done ? "Its time has passed: edit its time first, then Resume." : done ? "" : "Resume turns it on again.") : "")}
+          {disabled} {archiveNotice ?? (trigger.disabled?.reason === "source_unreadable" ? (feed ? "Edit its feeds, then Resume." : "Edit its when, then Resume.") : trigger.disabled?.reason === "auto_paused" ? (done && "passed" in done ? "Its time has passed: edit its time first, then Resume." : done ? "" : "Resume turns it on again.") : offWithAgent && agent && !archived && !done ? "Resume turns it on again." : "")}
         </p>
       )}
       {said && <ProblemCard problem={said} className="mt-4" />}
