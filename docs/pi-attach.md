@@ -37,8 +37,9 @@ reads it: the revision's `computer`, else its `place`, else the place its launch
 start), its runner (the front's listening socket handed to the run's process, and its hand-over), its spec (the front),
 and the attach route.
 
-When the server reports no computer or a computer other than a sandbox, `agentrun pi --run RUN_ID` and
-`agentrun pi --continue` print `agentrun runs message RUN_ID --content TEXT` and exit 1 without asking for or sending a message.
+If the run reports a non-sandbox computer or, without a computer, a runner place, `agentrun pi --run RUN_ID` and
+`agentrun pi --continue` exit 1 without asking for or sending a message and name the other terminal command when known,
+otherwise explaining that pi needs a sandbox and showing `agentrun runs message RUN_ID --content TEXT`.
 
 A pi run on no computer, or on a desktop, phone, browser or embedded device, takes none: no front is opened and no
 socket handed down; `GET /v2/runs/{run_id}/attach/pi` answers it as it answers a run that takes no terminal (as a

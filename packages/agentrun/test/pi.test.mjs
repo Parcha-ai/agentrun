@@ -84,7 +84,7 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
     }
     const agent = /^\/v2\/agents\/([^/]+)(\/runs)?$/.exec(req.url);
     if (agent && !Object.hasOwn(agents, agent[1])) return notFound();
-    if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]] });
+    if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], revision: "rev-1", definition: agents[agent[1]] });
     if (agent && req.method === "POST") {
       const entry = { agent: agent[1], body: JSON.parse(body) };
       seen.creates.push(entry);
@@ -181,21 +181,30 @@ const within = (promise, ms = 10_000) => Promise.race([promise, sleep(ms, "still
 
 const SANDBOX = { harness: "pi", computer: { kind: "sandbox", provider: "docker" } };
 
-for (const computer of [null, { kind: "browser" }]) {
+for (const [label, harness, computer] of [
+  ["pi on the runner", "pi"],
+  ["pi with a browser", "pi", { kind: "browser" }],
+  ["Claude Code on the runner", "claude-agent"],
+  ["an unreadable agent on the runner", undefined],
+]) {
   for (const args of [["--run", "run-7"], ["--continue"]]) {
     for (const task of [[], ["--task", "go on"]]) {
-      test(`pi ${[...args, ...task].join(" ")} names the message command for an ended run with ${computer ? "a browser" : "no computer"}`, async (t) => {
-        const { base, seen, run } = await standIn(t, { status: "completed", answers: [403] });
-        run.computer = computer;
+      test(`pi ${[...args, ...task].join(" ")} names the next command for an ended run (${label})`, async (t) => {
+        const agents = harness ? { helper: { harness } } : {};
+        const { base, seen, run } = await standIn(t, { agents, status: "completed", answers: [403] });
+        Object.assign(run, { agent_id: "helper", revision: "rev-1", place: { mode: "runner" } });
+        if (computer) run.computer = computer;
         const { env } = scratch("pi");
         keepLastRun(env, "pi", { base }, run.run_id);
         let err = "";
         const io = { stdin: { isTTY: true }, stdout: { isTTY: true }, stderr: { write: (text) => (err += text) } };
         const code = await runLocal(PI, ["pi", ...args, ...task, "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
         assert.equal(code, 1);
-        assert.deepEqual(seen.requests, ["GET /v2/runs/run-7"]);
+        assert.deepEqual(seen.requests, ["GET /v2/runs/run-7", "GET /v2/agents/helper"]);
         assert.deepEqual(seen.upgrades, []);
-        assert.equal(err, `Run run-7 has no terminal: pi's opens on a run in a sandbox.\nagentrun runs message run-7 --content TEXT --base-url ${base}\n`);
+        assert.equal(err, harness === "claude-agent"
+          ? `This run is on Claude Code, which \`agentrun pi\` can't open. Use \`agentrun claude --run run-7 --base-url ${base}\`.\n`
+          : `\`agentrun pi\` can't open run run-7: pi's terminal needs a run in a sandbox.\nagentrun runs message run-7 --content TEXT --base-url ${base}\n`);
       });
     }
   }
@@ -203,7 +212,9 @@ for (const computer of [null, { kind: "browser" }]) {
 
 for (const [label, reads] of [
   ["a sandbox", () => ({ status: "running", computer: { kind: "sandbox" } })],
-  ["no computer field", () => ({ status: "running" })],
+  ["a sandbox computer on the runner", () => ({ status: "running", computer: { kind: "sandbox" }, place: { mode: "runner" } })],
+  ["a sandbox place", () => ({ status: "running", place: { mode: "sandbox", box: "docker" } })],
+  ["neither computer nor place", () => ({ status: "running" })],
   ["a failed read", (n) => n === 1 ? null : undefined],
 ]) test(`pi --run attaches with ${label}`, async (t) => {
   const { base } = await standIn(t, { reads });

@@ -107,7 +107,8 @@ export const PI = {
       ({ capLine, sent } = joined);
       runId = values.run;
       if (joined.noTerminal) {
-        io.stderr.write(`Run ${runId} has no terminal: pi's opens on a run in a sandbox.\nagentrun runs message ${runId} --content TEXT${targetFlags(values)}\n`);
+        if (joined.other) io.stderr.write(`${joined.other}\n`);
+        else io.stderr.write(`\`agentrun pi\` can't open run ${runId}: pi's terminal needs a run in a sandbox.\nagentrun runs message ${runId} --content TEXT${targetFlags(values)}\n`);
         return 1;
       }
       if (runId === undefined) ({ runId, agent, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "pi", harness: "pi", label: "pi", variable: "AGENTRUN_PI_AGENT", madeOn: PI_MODEL }));
