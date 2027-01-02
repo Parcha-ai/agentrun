@@ -197,7 +197,7 @@ test("a wake that waits for its turn holds no person's message back: that one jo
   ends();
 });
 
-for (const [whose, news] of [["a person's message", {}], ["a worker's news", { answers: false, mid_turn: true, origin: { kind: "trigger", trigger_id: "trg_1", source: "run", owner: true } }]]) test(`${whose} that comes while a person's stop ends the turn joins nothing in it: it is one turn, the next`, { timeout: 60_000 }, async (t) => {
+for (const [whose, news] of [["a person's message", {}], ["a worker's news", { answers: false, origin: { kind: "trigger", trigger_id: "trg_1", source: "run", owner: true } }]]) test(`${whose} that comes while a person's stop ends the turn joins nothing in it: it is one turn, the next`, { timeout: 60_000 }, async (t) => {
   const at = await atWork(t);
   const { seen } = at;
   await until(() => seen.length === 1, "the first turn", 20_000);
@@ -214,6 +214,21 @@ for (const [whose, news] of [["a person's message", {}], ["a worker's news", { a
   at.end("completed");
   await new Promise((resolve) => setTimeout(resolve, 600));
   assert.equal(seen.length, 3, "once");
+});
+
+test("a team's message that comes while a person's stop ends the turn is refused: it joins nothing and is no turn", { timeout: 60_000 }, async (t) => {
+  const at = await atWork(t);
+  const { seen } = at;
+  await until(() => seen.length === 1, "the first turn", 20_000);
+  await at.escape();
+  at.state = "open_turn";
+  await sendCommand(at.opened.server, "run-1", { kind: "steer", body: { text: "say 3", message_id: NEXT, answers: false, mid_turn: true, origin: { kind: "trigger", trigger_id: "trg_1", source: "schedule", owner: true } } });
+  const row = async () => (await at.opened.server.commands("run-1", 0)).find(({ body }) => body?.message_id === NEXT);
+  await until(async () => (await row())?.refused, "the message is refused", 20_000);
+  at.end("interrupted");
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.equal((await row()).refused, "This worker takes no messages from its team until its person writes to it.");
+  assert.deepEqual(seen, ["turn Go.", "settled, 0 given back"]);
 });
 
 test("a message handed over while the turn's request waits to be let go is not in it: stopped then, that message is the next turn", { timeout: 60_000 }, async (t) => {

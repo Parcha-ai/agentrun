@@ -79,7 +79,9 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
     if (then === "stop") {
       await sendCommand(server, RUN, { kind: "stop" });
       await server.flush?.();
-      await pause(300);
+      // On pi an answer placed before the Stop has ended the run is in the conversation: this one is placed after.
+      if (when === "resting" && harness === "pi") await until(async () => (await server.runs.get(RUN)).state === "stopped", "the Stop ends the run");
+      else await pause(300);
     }
     if (then === "cancel") {
       await sendCommand(server, RUN, { kind: "cancel" });

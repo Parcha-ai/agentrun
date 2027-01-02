@@ -44,7 +44,7 @@ const rowOf = (value: unknown): Row | undefined => {
 };
 
 export type EarlierFolderDeps = {
-  readonly store: Pick<Store, "runs" | "settings" | "sealedKeys" | "triggers" | "runOfOrigin" | "commands">;
+  readonly store: Pick<Store, "runs" | "settings" | "sealedKeys" | "triggers" | "runOfOrigin" | "commands" | "readJournal">;
   readonly data: string;
   readonly sealKey: Buffer | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;

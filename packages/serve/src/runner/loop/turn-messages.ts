@@ -253,6 +253,9 @@ export function createTurnMessages(live: {
   /** The submissions a CLI's adapter said its model took (message_taken), and who waits on one of them. */
   const takenIds = new Set<string>();
   const takenWaiters = new Map<string, (() => void)[]>();
+  /** The steers withdrawTeam took back, their rows refused: a session that says one taken later (a recovered turn says so
+   *  of what it was told to stop) records nothing for it. */
+  const withdrawnSteers = new Set<string>();
   const modelTook = (id: string): Promise<void> =>
     takenIds.has(id) ? Promise.resolve() : new Promise<void>((resolve) => takenWaiters.set(id, [...(takenWaiters.get(id) ?? []), resolve]));
   /** The record each CLI steer goes to, by steer id, until the model took it. */
@@ -291,6 +294,7 @@ export function createTurnMessages(live: {
    *  before a request was made is that request's. */
   const sessionTook = (ids: readonly string[], next = false, inOrder?: true): void => {
     for (const id of ids) {
+      if (withdrawnSteers.has(id)) continue;
       // Told among the model's words where it was taken: what the model says from here on stands after the message, however
       // late its record entry is written. Else the words may be its answer already, and are cut at each request's start.
       if (inOrder) joining.get(id)?.joins?.();
@@ -576,6 +580,30 @@ export function createTurnMessages(live: {
     return steeredIn.shift();
   };
 
+  /** A client's Esc cut the turn: the team's messages (rows `team`) no turn has read are taken out of where they wait, so
+   *  none becomes one. Answers their rows, for the caller to refuse. */
+  const withdrawTeam = async (theSession: AdapterSession, team: ReadonlySet<number>): Promise<number[]> => {
+    const rows: number[] = [];
+    for (let at = afterTurn.length - 1; at >= 0; at--) {
+      const { commandId } = afterTurn[at]!;
+      if (commandId === undefined || !team.has(commandId)) continue;
+      afterTurn.splice(at, 1);
+      rows.unshift(commandId);
+    }
+    for (const id of unreadSteers()) {
+      const commandId = cliSteers.get(id)?.commandId;
+      if (commandId === undefined || !team.has(commandId)) continue;
+      withdrawnSteers.add(id);
+      await theSession.stopUnread?.([id], { unquoted: true });
+      cliSteers.delete(id);
+      joining.delete(id);
+      handed.delete(id);
+      if (steeredIn.includes(id)) steeredIn.splice(steeredIn.indexOf(id), 1);
+      rows.push(commandId);
+    }
+    return rows;
+  };
+
   /** A turn that ended on its question to the person: their oldest message that no turn has answered, as the run's next
    *  turn, or undefined. It answers the question, so the run neither waits for one nor parks. A trigger's message and the
    *  runner's own text answer nothing, and stay where they are. Awaits nothing: what comes after this look finds the wait,
@@ -594,6 +622,10 @@ export function createTurnMessages(live: {
       return sendAfterTurn(live.gate!, queued);
     });
   };
+
+  /** Whether a person's message (none of rows `team`) still waits for a turn. */
+  const personWaits = (team: ReadonlySet<number>): boolean =>
+    [...afterTurn.map((one) => (one.answersNothing ? undefined : one.commandId)), ...unreadSteers().map((id) => cliSteers.get(id)!.commandId)].some((id) => id !== undefined && !team.has(id));
 
   /** The person's messages steered into a CLI's turn that its model is not known to have. */
   const unreadSteers = (): string[] => steeredIn.filter((id) => !takenIds.has(id) && cliSteers.get(id)?.commandId !== undefined);
@@ -707,5 +739,5 @@ export function createTurnMessages(live: {
     return live.session!.turnEnd();
   };
 
-  return { steeredIn, steeredPi, placeableId, lastTurnInput, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, sessionTook, requestMade, takenAt, stopLeaves, answersRecorded, turnSettled, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, sayUnread, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendsNext, sendAfterTurn };
+  return { withdrawTeam, personWaits, steeredIn, steeredPi, placeableId, lastTurnInput, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, sessionTook, requestMade, takenAt, stopLeaves, answersRecorded, turnSettled, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, sayUnread, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendsNext, sendAfterTurn };
 }

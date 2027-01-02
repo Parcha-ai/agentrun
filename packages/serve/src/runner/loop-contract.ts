@@ -389,6 +389,9 @@ export interface LoopDeps {
    *  answers Loop.heldForClients by it and tells it on. A loop in the runner's own process answers no heldForClients, so
    *  what it tells changes nothing. */
   heldForClients?: (held: boolean) => void;
+  /** Told once a client's Esc has ended a turn and the record says so: it writes no command row, and ends no run, so
+   *  nothing else would tell a lead that its worker waits (team-workers.ts tellPersonStopped). */
+  turnEscaped?: () => void;
   /** A learning child's (a check's replay run, an audit's shadow run): aborted at its deadline (runner.ts
    *  cancelOverdue), after which its loop sends no model request; the runner's cancel then stops it. Absent for any other
    *  run. */

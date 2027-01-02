@@ -55,7 +55,9 @@ import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { wasPassedOn } from "../store/new-runner-wait.js";
 import { stoppedOnItsWay } from "../team-stop.js";
-import { BY_TEAM } from "../team.js";
+import { BY_TEAM, PERSON_STOPPED } from "../team.js";
+import { shutToTeam } from "../team-person-stop.js";
+import { tellPersonStopped } from "../team-workers.js";
 import { isObject } from "../validate.js";
 import type { Store } from "../store/index.js";
 import { RunnerClosing } from "../workspace/archil-claim.js";
@@ -1445,6 +1447,13 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
 
+  /** A team's message (`mid_turn`, trigger-targets.ts) to a run its person stopped is never handed to its loop. */
+  const shutTeamRow = async (row: Command): Promise<boolean> =>
+    row.kind === "steer" && (row.body as { mid_turn?: unknown } | null)?.mid_turn === true && store.readJournal !== undefined && (await shutToTeam(store as Store, row.runId, row.createdAt));
+  /** Who hears of a person's stop of worker run `runId` (team-workers.ts). News: a failure ends no claim. */
+  const tellStopped = (runId: string): Promise<void> =>
+    tellPersonStopped(store as unknown as Store, runId, Date.now()).catch((error: Error) => emit({ type: "error", runId, step: "team news", message: error.message }));
+
   /** Hands the run's new command rows to its loop: stop as stop(), the other kinds as command(); refusals are taken. The
    *  run's end waits for it (finish), so a refusal of a command the loop had when it ended is written before the release;
    *  once the end has sealed the claim, an answer still to come is dropped: nothing written, nothing said. `given`: the
@@ -1501,7 +1510,9 @@ export function startRunner(options: RunnerOptions): Runner {
           let outcome: Awaited<ReturnType<typeof held.loop.command>>;
           try {
             held.handing = { id: row.id, at: performance.now() };
-            outcome = COMMAND_KINDS.has(row.kind) ? await handed(held, row) : { refused: `no command is of kind ${JSON.stringify(row.kind)}` };
+            outcome = !COMMAND_KINDS.has(row.kind) ? { refused: `no command is of kind ${JSON.stringify(row.kind)}` }
+              : (await shutTeamRow(row)) ? { refused: PERSON_STOPPED }
+              : await handed(held, row);
           } catch (error) {
             if (isFenced(error) || held.fence.state.sealed || shutdown.killed) throw error;
             blocked = { error };
@@ -1514,6 +1525,7 @@ export function startRunner(options: RunnerOptions): Runner {
           if ("refused" in outcome) {
             await store.take(held.claim, row.id, "refused", outcome.refused);
             emit({ type: "refused", runId: held.claim.runId, commandId: row.id, reason: outcome.refused });
+            if (outcome.refused === PERSON_STOPPED) await tellStopped(held.claim.runId);
           }
           held.cursor = Math.max(held.cursor, row.id);
         }
@@ -2412,6 +2424,9 @@ export function startRunner(options: RunnerOptions): Runner {
       // process is gone does (closesUnder): handed back cut drain if so, else it ends failed as before.
       closesUnder: async () => (heldNow ? closesUnder(heldNow) : false),
       closing: () => closingWithin(RUN_GONE_CLOSE_WAIT_MS),
+      turnEscaped: () => {
+        if (heldNow) void tellStopped(heldNow.claim.runId);
+      },
       // At rest with a client attached (Loop.heldForClients): a runner that drains hands the run on now (Runner.close).
       heldForClients: (on) => {
         if (on && heldNow) cameToRest(heldNow);

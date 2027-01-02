@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { browserSendMeter, refusalWords, runnerSendDay } from "../dist/browser-sends.js";
 import { teamCall } from "../dist/runner/team-rows.js";
 import { readLaunchBody } from "../dist/run-launch.js";
-import { knownWorkerLimits, LEAD_PAUSED, startRowId, TEAM_STOPPED } from "../dist/team.js";
+import { knownWorkerLimits, LEAD_PAUSED, PERSON_STOPPED, startRowId, TEAM_STOPPED } from "../dist/team.js";
 import { endTeam } from "../dist/team-stop.js";
 import { ensureTeamWake, teamWakeGoesOn, teamWakeId, waitingWorkers } from "../dist/team-workers.js";
 import { OFF_BY_PERSON, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
@@ -510,7 +510,7 @@ for (const stopped of [false, true]) test(`a lead's message to a worker that res
   none = undefined;
   const times = async (words) => (await at.told(a)).join("\n").split(words).length - 1;
   if (stopped) {
-    assert.equal(await at.call({ action: "message", name: "a", content: `And again. ${work}` }), "team: a was stopped: only its person opens it again.");
+    assert.equal(await at.call({ action: "message", name: "a", content: `And again. ${work}` }), "team: This worker takes no messages from its team until its person writes to it.");
     await at.tick();
     return assert.deepEqual([at.sent("message").length, (await at.store.runs.get(a)).state, await times("And again.")], [1, "stopped", 0]);
   }
@@ -605,6 +605,25 @@ test("a message the host took, whose worker asks its person by the time it is br
   await until(() => at.sent("message").length === 2, 60_000, "handed again");
   await until(async () => (await at.told(a)).some((text) => text.endsWith("Read me later.")), 60_000, "read").catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(at.host.taken)}`); });
   assert.equal((await at.told(a)).filter((text) => text.endsWith("Read me later.")).length, 1, "once");
+});
+
+test("a message the host took, whose worker its person stops before it is brought, is refused, and the lead hears once that it was not delivered", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  const { run } = await atWork(t, at, "a");
+  at.host.hold = true;
+  assert.deepEqual(await at.call({ action: "message", name: "a", content: "One more thing." }), { sent: "a" });
+  await until(async () => (await at.tick(), at.sent("message").length === 1), 60_000, "handed");
+  const [sent] = at.sent("message");
+  const firing = () => at.store.triggers.firing(sent.trigger_id, sent.firing_id);
+  await until(async () => (await firing()).state.kind === "awaiting_host_delivery", 30_000, "taken");
+  assert.equal((await at.api("POST", `/runs/${run}/stop`)).status, 200);
+  await stateIs(at, run, "stopped");
+  // The host brings it twice: the second finds its firing over.
+  assert.deepEqual([(await at.take(sent)).status, (await at.take(sent)).status], [409, 422]);
+  assert.deepEqual([(await firing()).status, (await firing()).reason], ["skipped", PERSON_STOPPED]);
+  const told = (await at.store.triggers.firings(teamWakeId(at.lead))).filter(({ payload }) => payload?.includes("not delivered"));
+  assert.deepEqual(told.map(({ payload }) => payload), [`A message to a was not delivered. ${PERSON_STOPPED}`]);
+  assert.ok(!(await at.store.commands(run, 0)).some(({ body }) => body?.message_id === sent.firing_id), "nothing was written to the worker");
 });
 
 const SPENT = answers(409, { code: "wake_tries_spent", wake: "rest", tries_spent: true });
@@ -1495,7 +1514,7 @@ test("a lead's message to a worker that its host stopped is refused", { timeout:
   const at = await leading(t, ["a"]);
   assert.equal((await at.api("POST", `/runs/${at.runs.a}/stop?by_host=true`)).status, 200);
   await stateIs(at, at.runs.a, "stopped");
-  assert.equal(await at.call({ action: "message", name: "a", content: "Go on." }), "team: a was stopped: only its person opens it again.");
+  assert.equal(await at.call({ action: "message", name: "a", content: "Go on." }), "team: This worker takes no messages from its team until its person writes to it.");
 });
 
 test("a stop of a lead without its host's word ends its workers, with a server token too", { timeout: 280_000 }, async (t) => {

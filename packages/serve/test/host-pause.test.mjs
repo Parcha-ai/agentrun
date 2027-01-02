@@ -589,7 +589,7 @@ test("a worker its host paused at its question reads the same to its lead as one
   // Stopped by its person it is no longer one that asks: its lead can't write to it, and hears that it ended.
   await at.pause(awake);
   assert.equal((await at.api("POST", `/runs/${awake}/stop`)).body.stopped, true);
-  assert.match((await seen("awake")).sent, /was stopped: only its person opens it again/);
+  assert.match((await seen("awake")).sent, /This worker takes no messages from its team until its person writes to it\./);
   assert.notEqual((await at.listed(lead, "awake")).state, "asks");
   await until(async () => (await at.tick(), (await news(awake)).length > 1), MIN, "its lead hears of the stop");
   assert.deepEqual(await news(awake), [`Run ${awake} asks a question.`, `Run ${awake} waits: stopped.`]);
