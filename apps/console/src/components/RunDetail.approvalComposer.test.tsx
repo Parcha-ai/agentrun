@@ -32,6 +32,16 @@ describe("RunDetail's message box while an approval waits", () => {
     expect(text(html)).toContain("Sending it declines the waiting call");
   });
 
+  it.each([["an archived run", "run"], ["a run of an archived agent", "agent"]] as const)("%s has no box: the card keeps Allow and Deny and says nothing of typing", (_, source) => {
+    const html = renderToStaticMarkup(createElement(RunDetail, props({ run: { ...run, archived_at: "2026-11-05T09:00:00.000Z", archived_with: source } })));
+    const host = document.createElement("div");
+    host.innerHTML = html;
+    const card = host.querySelector("section[aria-label='Approval required']")!;
+    expect([...card.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Allow once", "Deny"]);
+    expect(card.textContent).not.toContain("type what to do instead");
+    expect(host.querySelector("#composer")).toBeNull();
+  });
+
   it("only while an approval waits: a run waiting on a question keeps the question's words", () => {
     const html = renderToStaticMarkup(createElement(RunDetail, props({ run: { ...run, pending: { kind: "question", question: "Which page?", asked_at: run.created_at } } })));
     expect(text(html)).toContain("Answer the question · Answers what the agent asked; the run goes back to work.");
