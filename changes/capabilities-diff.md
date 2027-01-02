@@ -1,0 +1,5 @@
+---
+packages: repo
+kind: ci
+---
+`packages/serve/scripts/capabilities-diff.mjs` compares what two servers offer, as GET /v2/capabilities says it, and fails on any difference its allowlist does not name: each decision provider, harness and tool's availability, what each web tool resolves to on each harness, and the browser vendor. Run at a deploy with `--a <staging-url> --b <prod-url>`, it names a decision provider one environment has and the other lacks (`decisions.jev.available: a=true b=false`) before a run finds it missing. With `--a-env`/`--b-env` it starts two local servers from two files of variable names, each set to a placeholder, on the faux model, with every connection past loopback refused. An allowlist entry (`capabilities-diff.allow.json`) needs a why, and one that matches no difference fails as stale. CI runs its test (`capabilities-diff` job, and only there). At a deploy, the `capabilities-diff` workflow runs it against two servers' URLs: `gh workflow run capabilities-diff.yml -f a=<base-url> -f b=<base-url>`.
