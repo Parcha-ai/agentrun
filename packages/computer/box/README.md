@@ -16,6 +16,8 @@ Only the amd64 package has a pinned checksum, so arm64 keeps the folder client a
 Give the computer its usual run and epoch labels and a mount of the form
 `{ kind: "archil", shared: true, disk, region, token, cwd: "agents/a1", readOnly: ["desk"], hidden: [".private"] }`.
 Commands default to that agent directory under `/workspace`. Other agents' directories are on the same disk.
+With `alone: true` (and no `readOnly` or `hidden`) only that agent directory is mounted, at the same path: the rest of
+the disk is not in the computer.
 The helper always binds `repos` read-only. The optional lists name additional read-only directories and directories
 to cover with empty root-only mounts. Use distinct names other than `agents` and `repos`.
 A missing mount stops a command with code `stale`. A mount lost during the command means its last writes may be missing.

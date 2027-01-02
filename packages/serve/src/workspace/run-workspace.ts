@@ -23,8 +23,8 @@ import type { AttachableComputer, MountCheck } from "./attach.js";
 import { heldFilesWorkspace } from "./held-files.js";
 import { localWorkspace, makeFolderUnder } from "./local.js";
 import { refuseLinkedFolders } from "./folder-links.js";
-import { agentFolder, agentKey, agentWorkspaceFolder, agentWorkspaceKey, runFolder, runKey } from "./paths.js";
-import { type Mounts, mountedKey, placesBy, type RunPlaces } from "./run-places.js";
+import { agentFolder, agentKey, agentWorkspaceFolder, agentWorkspaceKey, runFolder, runKey, SERVER_FOLDER } from "./paths.js";
+import { type Mounts, mountedKey, placesAlone, placesBy, type RunPlaces } from "./run-places.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import type { Redact } from "../runner/redact.js";
 
@@ -65,6 +65,8 @@ export type RunWorkspaceOptions = {
   readonly mounts?: Mounts;
   /** The same on an Archil disk: a computer that copies has a copy of that folder, the run's own inside it. */
   readonly copies?: true;
+  /** With mounts "workspace" in Mode 2, asked once: whether this claim's computer mounts the agent's folder alone. */
+  readonly alone?: () => Promise<boolean>;
 } & (
   | { readonly mode: 1; /** The data directory. */ readonly data: string }
   | {
@@ -85,6 +87,8 @@ export interface RunWorkspace {
   readonly workspace: Workspace;
   /** Where the run's files are in a computer that mounts its agent's one folder (RunWorkspaceOptions.mounts, copies). */
   readonly places?: RunPlaces;
+  /** A computer of this claim's mounts the disk itself, shared: all of it, or the agent's folder alone. */
+  readonly wholeDisk?: "whole" | "alone";
   /** Mode 2: this open made the run's folder (none was there), so nothing is in it yet and placeRunInputs looks for
    *  nothing there. Absent when the folder was there (a resumed or retried claim) and in Mode 1, whose reads are local. */
   readonly rootMade?: true;
@@ -128,7 +132,7 @@ export function openedAtUse(open: () => Promise<RunWorkspace>): { workspace(): P
 export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<RunWorkspace> {
   const { agentId, runId, log, mounts, copies } = options;
   if ((mounts || copies) && options.folder === "agent") throw new TypeError("a run on its agent's one folder has a folder of its own in it");
-  const places = placesBy(agentId, runId, { ...(mounts ? { mounts } : {}), ...(copies ? { copies } : {}) });
+  let places = placesBy(agentId, runId, { ...(mounts ? { mounts } : {}), ...(copies ? { copies } : {}) });
   if (options.mode === 1) {
     if (options.view) throw new TypeError("a workspace disk's view is on Archil: Mode 2 alone");
     // The run's folder, made here at the claim (the server's start made it before the per-run process ran): a fresh run has
@@ -154,10 +158,14 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     try { log(message); } catch { /* the caller's log */ }
   };
   if (options.view && options.folder !== "agent") throw new TypeError("a workspace disk's view goes with an agent's workspace alone");
+  // The whole disk, or for this claim the agent's folder alone, at the same paths either way.
+  const wholeDisk = mounts === "workspace" ? ((await options.alone?.()) ? "alone" as const : "whole" as const) : undefined;
+  if (wholeDisk === "alone") places = placesAlone(places!);
+  const shared = wholeDisk && { cwd: agentKey(agentId), ...(wholeDisk === "alone" ? { alone: true as const } : { hidden: [SERVER_FOLDER] }) };
   const workspace = archilWorkspace(claim.disk, options.folder === "agent" ? agentWorkspaceKey(agentId) : runKey(agentId, runId), {
     serverFiles: claim.serverFiles === true,
     ...(options.view ? { view: true } : {}),
-    ...(mounts && places ? { mounts: { key: mountedKey(agentId, mounts), places } } : {}),
+    ...(mounts && places ? { mounts: { key: mountedKey(agentId, mounts), places, ...(shared ? { shared } : {}) } } : {}),
     ...(copies && places ? { copies: { key: agentKey(agentId), runId, places } } : {}),
     ...(claim.image === undefined ? {} : { image: claim.image }),
     onCleanupFailed: say,
@@ -189,5 +197,5 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   await swept;
   const cut = heldFilesWorkspace(workspace, redact, undefined, say);
   let ended: Promise<void> | undefined;
-  return { workspace: cut, ...(places ? { places } : {}), ...(made ? { rootMade: true as const } : {}), end: () => (ended ??= sweep("end")) };
+  return { workspace: cut, ...(places ? { places } : {}), ...(wholeDisk ? { wholeDisk } : {}), ...(made ? { rootMade: true as const } : {}), end: () => (ended ??= sweep("end")) };
 }

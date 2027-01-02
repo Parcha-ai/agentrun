@@ -1098,6 +1098,29 @@ test("whole disk and folder labels and mount tables cannot stand in for each oth
 	assert.ok(computer.mountDrift(want, read(`${base.disk}:/${MOUNT.folder} /workspace fuse.archil rw`)).length);
 });
 
+test("a disk's agent folder mounted alone is its own mount: labelled, read at its own path, never taken for the whole disk", async () => {
+	const { token: _token, hidden: _hidden, readOnly: _readOnly, ...source } = shared;
+	const alone = { ...source, token: TOKEN, alone: true };
+	assert.deepEqual(computer.checkMount(alone, ["archil"]), []);
+	for (const change of [{ hidden: ["server"] }, { readOnly: ["desk"] }, { alone: false }]) assert.ok(computer.checkMount({ ...alone, ...change }, ["archil"]).length);
+	const labels = { ...LABELS, ...archilLabels(alone) };
+	noToken(labels, "labels");
+	const recorded = { ...source, alone: true };
+	assert.deepEqual(recordedMount(labels), recorded);
+	const want = { ...recorded, epoch: 3, exclusive: false };
+	assert.deepEqual(computer.readBackOf(alone, 3), want);
+	const row = `${base.disk}:/agents/a1[${base.region}] /workspace/agents/a1 fuse.archil rw,nosuid,nodev`;
+	const read = (mounts, as = recorded) => archilReadBack({ mounts, epoch: 3, served: true, recorded: as });
+	assert.deepEqual(read(row), want);
+	assert.equal(read("proc /proc proc rw"), undefined);
+	const whole = `${base.disk} /workspace fuse.archil rw,nosuid,nodev\n${base.disk} /workspace/repos fuse.archil ro,nosuid,nodev`;
+	for (const bad of [row.replace("agents/a1[", "agents/a2["), `${row}\n${whole}`, row.replace("nodev", "dev")]) assert.ok(computer.mountDrift(want, read(bad)).length, bad);
+	assert.ok(computer.mountDrift(want, read(whole, source)).length);
+	const root = fakeRoot({});
+	assert.equal((await archilMount({ root, mount: alone, self: { id: "one" }, timeoutMs: 1000, releaseOlder: () => assert.fail("no takeover") })).ok, true);
+	assert.deepEqual(root.calls[1].argv, [ARCHIL_HELPER, "share", base.disk, base.region, source.cwd, "alone"]);
+});
+
 test("share goes directly to serve without takeover or force, even on a held error", async () => {
 	for (const exitCode of [0, 4]) {
 		const root = fakeRoot({ share: { exitCode, output: "held by another client " + TOKEN } });

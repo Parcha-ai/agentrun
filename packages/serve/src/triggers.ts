@@ -2,6 +2,7 @@ import { KEPT_PREFIX } from "./store/store.js";
 import { runsWithSettings } from "./workspace/run-settings.js";
 import { commandWake, commandState, stopCommands } from "./workspace/command-watch.js";
 import { hasWholeDisk, openToOutsiders } from "./workspace/outsiders.js";
+import { refuseWholeDiskWhileEarlierRunner } from "./runner/presence.js";
 // Triggers: what starts a run with no caller. A trigger is a source (one of the registry's adapters,
 // trigger-adapters.ts: a schedule on a clock, a signed webhook pushed to the server) and a target (a run of an agent,
 // under its own or its agent's cap when it has one, or a message to one run). They live in the store (store.triggers):
@@ -68,7 +69,7 @@ import { workerOf } from "./team-proof.js";
 import { personStopOf } from "./team-person-stop.js";
 import { anyOpen, endsShown, lostEnds, onlyWaiting, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers, type Waiting, waitOf, escapeEvent, tellNotDelivered, tellPersonStopped } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
-import { AUTO_PAUSED, firingKey, lastOf, LEAD_SETTLE_MS, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, START_TURNED_OFF, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_NOT_ITS_OWN, WAKE_OUTSIDE, WAKE_OUTSIDE_TOO, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
+import { AUTO_PAUSED, firingKey, lastOf, LEAD_SETTLE_MS, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, START_TURNED_OFF, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_EARLIER_RUNNER, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_NOT_ITS_OWN, WAKE_OUTSIDE, WAKE_OUTSIDE_TOO, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { GivenSecret } from "./trigger-signatures.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
@@ -289,7 +290,7 @@ export type TriggerDeps = {
    *  ordered on this server alone. */
   onStore?: StoreTurn;
   /** Where the triggers and their firings live, and the agents they run as (an archived agent's turn off with it). */
-  store: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin" | "readJournal"> & Partial<Pick<Store, "pairedComputers" | "runAttempts" | "settings">>;
+  store: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin" | "readJournal"> & Partial<Pick<Store, "pairedComputers" | "runAttempts" | "settings" | "runners">>;
   /** The refusal of `agentId`'s trigger of source `kind` made or turned on here, when it cannot be (the connection it
    *  needs is not there, or not that agent's: GitHub not connected). Undefined, or no such dep, when it can. */
   unavailable?(kind: string, agentId: string): ApiError | undefined | Promise<ApiError | undefined>;
@@ -2233,6 +2234,11 @@ export class Triggers {
     for (const f of all) if (offWith(f) !== undefined) await settle([f], offWith(f)!);
     if (offWith(own) !== undefined) return;
     const on = all.filter((f) => offWith(f) === undefined);
+    // Kept, neither handed over nor let go by its time, while a runner that can't mount the disk is there.
+    if (on.length && this.store.runners && (await hasWholeDisk(this.store, runId)) && (await refuseWholeDiskWhileEarlierRunner(this.store.runners).then(() => false, () => true))) {
+      for (const f of on) await this.store.triggers.settle(f.triggerId, f.key, { retryAt: now + LOOK_MS, reason: WAKE_EARLIER_RUNNER, waitsOn: null });
+      return;
+    }
     await skip(on.filter((f) => now > untilOf(f)), WAKE_KEPT_TOO_LONG);
     const due = on.filter((f) => now <= untilOf(f));
     if (due.length === 0) return;

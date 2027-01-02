@@ -5903,14 +5903,33 @@ as they do for any run. The agent is told both paths, and its commands have the 
   its own folder there: its agent's files stay, and that run doesn't see them.
 
 **The whole workspace's disk.** A start may ask for it with `one_file_system: "workspace"`, from a server token alone.
-The switch above has nothing to do with it. No computer mounts the disk itself yet, so `capabilities.features.whole_disk`
-is false, and such a start is refused, naming the computer. A run that somebody outside the workspace can start or wake
-is never given the whole disk. It starts without it: with its agent's folder alone, and its read says `agent`, or in a
+The switch above has nothing to do with it. Where the run's folder is on an Archil disk laid out for it and its computer
+mounts a shared disk, the computer mounts the disk itself: the run starts in its agent's folder, sees every agent's
+folder and never the server's, and nothing is copied in or out. The run keeps that for its life, at every computer it
+goes on at. Any other such start is refused, naming the computer. `capabilities.features.whole_disk` is true where this
+server can give one: its folders are on Archil disks, a provider ready here mounts a shared disk, and no runner of an
+earlier release is there.
+While a runner of an earlier release is there, such a start, and a message that would open such a run again, is refused
+to be tried again, and a wake that comes due is kept until none is there. A run that somebody outside the workspace can
+start or wake is never given the whole disk. It starts without it: with its agent's folder alone, and its read says `agent`, or in a
 folder of its own where it takes no agent's folder (see what the switch leaves out, above). A run that has the whole disk
 is woken by the clock and by its workers' news alone. A wake or a message trigger on anything else is refused as it is
 set; one on record is put to rest when it comes due, and a message that comes all the same opens a run of its own. An
 event for a run that waits on a person (an answer, an approval, its cap, or the question its host paused it at), that a
 person stopped, that was cancelled or that is archived is skipped, and opens nothing.
+
+Whether somebody outside can reach such a run is asked again for every turn, before its computer is started or used
+again. Where the answer is yes, or the agent's triggers can't be read, that turn's computer mounts the agent's folder
+alone, at the same path: the session and the files stay where they are, and the agent is told what is mounted. A computer
+kept with the whole disk is saved and ended first, and a command of the run's that still ran there is ended with it.
+
+A computer that no longer answers and isn't read back as ended is on record under its agent, and the server goes on
+asking for its end. Until it is read back as ended, no run of that agent begins or goes on at another computer: they
+wait, their messages and wakes kept, and past a set time rest and say so. One that answers again is saved, then ended. A
+computer whose shared mount is gone (two looks, 15 seconds apart, while the server reaches the disk) is ended with no
+save and its disk user taken back. A computer that stands because its save failed keeps its disk user for the next try,
+until its deadline; it holds up its own run alone. A cancel has one try to save. A run deleted by itself saves what its
+computer holds, ends it, and only then removes its folder.
 
 #### Conversations: one run per sender thread
 

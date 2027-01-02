@@ -163,7 +163,7 @@ export async function runFolderStore(store: Pick<Store, "runs" | "settings" | "s
   const location = settings && (await diskForRead(store, run.id, run.agentId, settings, options.env, launch));
   if (!location) return undefined;
   const { disk, tell } = await serverDiskOf(store, run.id, location, settings, options);
-  const copies = launch.oneFileSystem && { key: agentKey(run.agentId), runId: run.id, places: copiedPlaces(run.agentId, run.id) };
+  const copies = launch.oneFileSystem === "agent" && { key: agentKey(run.agentId), runId: run.id, places: copiedPlaces(run.agentId, run.id) };
   return archilWorkspace(disk, runKey(run.agentId, run.id), {
     tell, serverFiles: await serverFilesOn(store, location.diskId),
     ...(copies ? { copies } : {}),

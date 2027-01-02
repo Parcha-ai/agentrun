@@ -36,7 +36,7 @@ export const NONE_OPENED = new Set([
   "store-release-upgrade", "store-roles", "store-schema-warning", "store-target-raw", "store-upgrade-snapshot",
   "store-worker", "template-catalog-contract",
   "timeline-interrupted-answer", "trigger-message-rules", "trigger-webhooks", "triggers", "turn-guard-limits",
-  "webhooks-computers", "webhooks-outbox", "webhooks-signing", "workflow-cap", "workflow-money",
+  "webhooks-computers", "webhooks-outbox", "webhooks-signing", "whole-disk-mount", "workflow-cap", "workflow-money",
   "workflow-read-restart",
   // Through sibling helpers.
   "api-keys", "api-only", "caller", "cancel-stopped-turn", "cluster-internal-ranges", "held-waits",

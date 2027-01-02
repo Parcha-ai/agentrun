@@ -932,6 +932,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     harness,
     ...(launch?.modelAccess || launch?.modelAccessMoves ? { modelLogin: (launch.modelAccess ?? launch.modelAccessMoves!.login).provider } : {}),
     ...(launch?.existingComputer ? { existingComputer: true as const } : {}),
+    ...(launch?.oneFileSystem === "workspace" ? { wholeDisk: true as const } : {}),
     ...(row.importedFrom ? { imported: { source: row.importedFrom.source, session: row.importedFrom.session } } : {}),
     kind: row.kind,
     ...(outcome ? { outcome } : {}),
@@ -1581,8 +1582,10 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // A run no runner may take yet: its journal says whether it waits for a computer.
   const waits = served && runRow.state === "running" && runRow.runner === null && runRow.backoffUntil !== null && runRow.backoffUntil > (deps.now ?? Date.now)()
     ? await (async next => {
-      const older = await store.settings.get(olderComputerKeyOf(runId)) as { unsaved?: boolean; since?: number } | undefined;
-      if (older?.unsaved && typeof older.since === "number") return { reason: "unsaved", since: iso(older.since), next_try_at: iso(next) };
+      const older = await store.settings.get(olderComputerKeyOf(runId)) as { unsaved?: boolean; lost?: boolean; since?: number } | undefined;
+      // Unsaved files in the run's last computer, or a computer of its agent's that does not answer.
+      const held = older?.unsaved ? "unsaved" : older?.lost ? "unreached" : undefined;
+      if (held && typeof older?.since === "number") return { reason: held, since: iso(older.since), next_try_at: iso(next) };
       return computerWaitOf(store.readJournal(runId, SERVED_JOURNAL), next, BACKGROUND_CONTEXT);
     })(runRow.backoffUntil) : undefined;
   const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind) || launch?.toldAnswers?.includes(kind))) ?? ((await filesUnfinished(store, runId, launch)) ? FILES_INCOMPLETE : undefined);

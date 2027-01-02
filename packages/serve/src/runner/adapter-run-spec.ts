@@ -76,7 +76,8 @@ import { withFalVoice } from "../workspace/fal-voices.js";
 import { BROWSER_SKILL, withDeviceSkill, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
 import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
-import { mountsOf, type RunPlaces } from "../workspace/run-places.js";
+import { mountsOf, placesAlone, type RunPlaces } from "../workspace/run-places.js";
+import { reachedNow } from "../workspace/outsiders.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { attachedIn, runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
 import { takeEarlierFolder } from "./earlier-folder.js";
@@ -185,6 +186,8 @@ export interface ClaimComputer {
   readonly replaced?: Replaced;
   /** The kept computer it took back and saved whole (computer-for-claim.ts ClaimComputer.savedWhole). */
   readonly savedWhole?: string;
+  /** The commands this claim cut off with a kept computer (computer-for-claim.ts ClaimComputer.cutCommands). */
+  readonly cutCommands?: readonly string[];
   /** What became of the commands an earlier claim's runner did not see end (computer-for-claim.ts ClaimComputer.lookAtLeft). */
   readonly lookAtLeft?: AdapterRunSpec["lookAtLeft"];
   /** The kind of computer a park of the run keeps (computer-for-claim.ts ClaimComputer.keeps). */
@@ -950,7 +953,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const oneFolder = mountsOf(launch, archil !== undefined);
   const ws = archil === undefined
     ? await openRunWorkspace({ mode: 1, agentId: runRow.agentId, runId: claim.runId, data: deps.data, log, ...oneFolder })
-    : await openRunWorkspace({ mode: 2, ...oneFolder, agentId: runRow.agentId, runId: claim.runId, archil, redact: cut, log, ...(letGo ? { firstWrite: { signal: letGo } } : {}) });
+    : await openRunWorkspace({ mode: 2, ...oneFolder, ...(launch.oneFileSystem === "workspace" ? { alone: () => reachedNow(deps.store, runRow.agentId, launch) } : {}), agentId: runRow.agentId, runId: claim.runId, archil, redact: cut, log, ...(letGo ? { firstWrite: { signal: letGo } } : {}) });
   holds.hold({ ws });
   mark("child.workspace", at, { mode });
   at = stepNow();
@@ -1084,7 +1087,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // the run's recordings folder, beside its folder, said on its timeline. A sandbox starts at the run's first call of it,
     // unless the run's hold or its checkout (where Archil has no serverless exec) needs it at the claim (startNow); its
     // making is recorded in the run's journal (onMade).
-    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, redact: cut, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), ...(ws.folderFound ? { folderFound: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), onSandboxLost: () => lost(), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId, undefined, archil.serverFiles) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), refusedLast: () => refusedLast(deps.journal(claim), context), ...(run.computerRefused ? { onRefused: run.computerRefused } : {}), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.passOn ? { passOn: run.passOn } : {}), ...(run.waitForComputer ? { waitForComputer: run.waitForComputer } : {}), ...(run.computerSilent ? { onComputerSilent: run.computerSilent } : {}), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), close: runnerCloseOf(run.signal, run.claimGone), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil), ...(archil.serverFiles ? { packDisk: archil.disk } : {}) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said), undefined, "computer_starting"), onConnected: (said) => run.phase?.(computerReadyWords(said), undefined, computerReadyTells(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, redact: cut, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), ...(ws.folderFound ? { folderFound: true as const } : {}), ...(ws.wholeDisk ? { wholeDisk: ws.wholeDisk } : {}), onMade: (kind) => run.computerMade?.(kind), onSandboxLost: () => lost(), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId, undefined, archil.serverFiles) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), refusedLast: () => refusedLast(deps.journal(claim), context), ...(run.computerRefused ? { onRefused: run.computerRefused } : {}), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.passOn ? { passOn: run.passOn } : {}), ...(run.waitForComputer ? { waitForComputer: run.waitForComputer } : {}), ...(run.computerSilent ? { onComputerSilent: run.computerSilent } : {}), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), close: runnerCloseOf(run.signal, run.claimGone), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil), ...(archil.serverFiles ? { packDisk: archil.disk } : {}) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said), undefined, "computer_starting"), onConnected: (said) => run.phase?.(computerReadyWords(said), undefined, computerReadyTells(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
   )));
 
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
@@ -1107,7 +1110,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const onepassword = await onepasswordAtClaim;
   // None on a machine somebody else made, whose owner reads every command's environment.
   const commandEnv = commandGrants && !existing ? withRunToken(github?.commandEnv, onepassword) : undefined;
-  const tools = await runTools(ws.workspace, computer.computer, { ...(launch.commandSeconds ? { commandSeconds: launch.commandSeconds } : {}), mode, noExec, context, ...(ws.places ? { places: ws.places } : {}), skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(computer.size ? { size: computer.size } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(claimSignal ? { stopped: claimSignal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  // A run's own process is told by its computer what its runner decided for the turn.
+  const places = computer.alone && ws.places ? placesAlone(ws.places) : ws.places;
+  const tools = await runTools(ws.workspace, computer.computer, { ...(launch.commandSeconds ? { commandSeconds: launch.commandSeconds } : {}), mode, noExec, context, ...(places ? { places } : {}), skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(computer.size ? { size: computer.size } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(claimSignal ? { stopped: claimSignal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   lost = () => backgroundLost(tools.hands);
   // A bash at the disk gets no 1Password token (workspace/run-tools.ts): a run with nothing else to hand hands nothing.
   const tokenHanded = tools.shell !== "local" || computerRuns(tools.computer);
@@ -1703,6 +1708,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(computer.savedWhole === undefined ? {} : { savedWhole: computer.savedWhole }),
     ...(computer.carriedCommands ? { carriedCommands: computer.carriedCommands } : {}),
     ...(computer.missed ? { missed: computer.missed } : {}),
+    ...(computer.cutCommands ? { cutCommands: computer.cutCommands } : {}),
     ...(computer.keepCommands ? { keepCommands: computer.keepCommands } : {}),
     ...(computer.lookAtLeft ? { lookAtLeft: computer.lookAtLeft } : {}),
     // A computer that reaches less than the internet: the model is told once in the run, on its first request, where it

@@ -34,7 +34,7 @@ import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { PARKED_BEFORE_SEND } from "./cap-terminal.js";
 import { createPersonWait, type PersonWait, turnCut, type WaitEnd } from "./loop/person-wait.js";
 import { CLIENT_GONE, armBackground, backgroundAlive, backgroundLossSaid, backgroundLost, type Hands, lookBackground, lostKey, onBackgroundChange, stoppedLine } from "@parcha/agentrun-kernel/kernel";
-import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundKeys, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
+import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundKeys, backgroundRequest, backgroundWords, commandLine, idOfKey, startedCommand, TOLD_AT_END } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, type HostStep, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { proxyAnswerOf } from "../timeline/legacy-cap-refusal.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
@@ -426,6 +426,9 @@ export interface AdapterRunSpec {
   readonly keepCommands?: (told: readonly string[]) => Promise<boolean>;
   readonly carriedCommands?: () => Promise<{ expired: string[]; told: string[] }>;
   readonly missed?: { commands: string[]; words: string }[];
+  /** Commands of the run's that still ran in a kept computer this claim ended without waiting for them, by key
+   *  (ClaimComputer.cutCommands): each is said once, as one whose computer was lost (computer-notes.ts lostNote). */
+  readonly cutCommands?: readonly string[];
   readonly keepNotes?: ReturnType<typeof import("./held.js").keepNotesFor>;
   /** The kept computer this claim took back and saved whole (ClaimComputer.savedWhole): what the run's root says of a copy
    *  out of it that did not land is taken back as the claim starts (final-sync.ts landedNote). */
@@ -2780,7 +2783,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               return await writeEnd(harness, root, gate, end, [], [], failedWith, endedAt);
             }
             if (unsaved) return await writeEnd(harness, await harness.root(context), gate, { state: "stopped", outcome: "stopped", summary: olderUnsavedEnd, byItself: true, brokeOff: true, noComputer: true }, []);
-            if (restsWithout(said(error), entries)) return await writeEnd(harness, await harness.root(context), gate, noComputerEnd(said(error), entries), []);
+            // A run that never worked rests too, where what it waited for is a computer of its agent's that is lost.
+            const lost = (error as { lostWait?: true }).lostWait === true && olderStaysEndMessage(said(error)) !== undefined;
+            if (restsWithout(said(error), entries) || lost) return await writeEnd(harness, await harness.root(context), gate, noComputerEnd(said(error), entries), []);
           }
           if (!stopReason && !gate.sealed && !deps.signal.aborted && (waits || triedAgain)) {
             await Promise.all([...opening.phaseWrites]);
@@ -4473,8 +4478,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const landed = landedNote(rootEntries ?? [], spec.savedWhole);
         if (landed) await harness.commit(async (tx) => void (await tx.appendEntry(wrapUpRoot.id, landed)), context);
         // pi takes the loss of a command into its turn in flight (tellBackground), and may have none to say it beside.
-        const lostHere = record && spec.computerNote !== undefined ? (backgroundIn(rootEntries ?? [], true).lost ?? []) : [];
-        computerNotes = [...dueComputerNotes(spec, rootEntries ?? []), ...lostHere.map((one) => lostNote({ key: lostKey(one), command: one.command }, deps.redact)), ...stoppedAnswerIn(rootEntries ?? [])];
+        const cutIds = new Set((spec.cutCommands ?? []).map(idOfKey));
+        const lostHere = record && spec.computerNote !== undefined ? (backgroundIn(rootEntries ?? [], true).lost ?? []).filter((one) => !cutIds.has(one.id)) : [];
+        const saidCut = backgroundIn(rootEntries ?? []).told;
+        const cut = (spec.cutCommands ?? []).filter((key) => !saidCut.has(key)).flatMap((key) => {
+          const command = startedCommand(rootEntries ?? [], idOfKey(key));
+          return command === undefined ? [] : [lostNote({ key, command }, deps.redact)];
+        });
+        computerNotes = [...dueComputerNotes(spec, rootEntries ?? []), ...cut, ...lostHere.map((one) => lostNote({ key: lostKey(one), command: one.command }, deps.redact)), ...stoppedAnswerIn(rootEntries ?? [])];
         // pi goes on with an open turn as its session opens, so its notes stand in the conversation before that. A pass that
         // runs no turn of the job's says none.
         if (!pendingLookBack && !turnsOver) {
@@ -5162,7 +5173,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (spec.hands && background) {
           const hands = spec.hands;
           for (const key of [...background.told, ...background.stopped.keys()]) toldNow.add(key);
-          if (background.lost?.length) backgroundLost(hands, background.lost);
+          const lost = background.lost?.filter((one) => !(spec.cutCommands ?? []).some((key) => idOfKey(key) === one.id));
+          if (lost?.length) backgroundLost(hands, lost);
           else if (background.started) armBackground(hands, background.stopped.keys());
           let looking = false;
           let shown: string | undefined;

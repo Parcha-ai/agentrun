@@ -565,8 +565,8 @@ async function sharedBox(t, { tree = "", version = "1.2.0-1797639690", home = "/
       --version) echo 'Archil Client: v${version}, 1001' ;;
       mount)
         [ "$ARCHIL_MOUNT_TOKEN" = '${TOKEN}' ] || exit 9
-        chmod 755 '${mp}'
-        echo "$2[${REGION}] ${mp} fuse.archil ${SHARED_CLIENT_OPTIONS} 0 0" >> '${mounts}'
+        chmod 755 "$3"
+        echo "$2[${REGION}] $3 fuse.archil ${SHARED_CLIENT_OPTIONS} 0 0" >> '${mounts}'
         ${tree}
         [ ! -e '${dir}/mount-fails' ] || { echo "$ARCHIL_MOUNT_TOKEN" >&2; exit 1; } ;;
       unmount) [ ! -e '${dir}/busy-fails' ] || exit 1
@@ -577,9 +577,9 @@ async function sharedBox(t, { tree = "", version = "1.2.0-1797639690", home = "/
   cmd("mount", `echo "mount $*" >> '${dir}/calls'
     for last do :; done
     [ "$last" != /proc ] || exit 0
-    if [ "$*" = "-o remount,bind,rw,nosuid,nodev ${mp}" ]; then
+    if [ "$*" = "-o remount,bind,rw,nosuid,nodev $last" ]; then
       [ ! -e '${dir}/remount-fails' ] || exit 1
-      exec sed -i 's| ${mp} fuse.archil rw,| ${mp} fuse.archil rw,nosuid,nodev,|' '${mounts}'
+      exec sed -i "s| $last fuse.archil rw,| $last fuse.archil rw,nosuid,nodev,|" '${mounts}'
     fi
     [ ! -e '${dir}/bind-fails' ] || exit 1
     case "$*" in
@@ -588,6 +588,8 @@ async function sharedBox(t, { tree = "", version = "1.2.0-1797639690", home = "/
       *) echo "${DISK} $last fuse.archil rw,nosuid,nodev 0 0" >> '${mounts}' ;;
     esac`);
   cmd("umount", `echo "uncover $*" >> '${dir}/calls'; for last do :; done; sed -i "\\| $last |d" '${mounts}'`);
+  // Root makes folders in the 0555 mountpoint; this user has to open it first.
+  cmd("mkdir", `[ "$3" != '${mp}/agents' ] || chmod 755 '${mp}'; exec /bin/mkdir "$@"`);
   chmodSync(mp, 0o555);
   t.after(() => { if (existsSync(mp)) chmodSync(mp, 0o755); });
   return b;
@@ -641,6 +643,27 @@ test("share mounts the root with the second client and locks down each top-level
   assert.equal(end.status, 0, end.stderr);
   assert.deepEqual(end.calls.filter(s => s.startsWith("shared ")).slice(-2), [`shared sync ${b.mp}`, `shared unmount ${b.mp}`]);
   assert.ok(!end.calls.some(s => /checkin|--force/.test(s)));
+});
+
+test("share alone mounts the agent's folder alone at its own path, and serve and checkin find it there", async t => {
+  const b = await sharedBox(t);
+  const at = `${b.mp}/agents/a1`;
+  const r = b.run([...SHARE, "alone"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.calls.includes(`shared mount ${DISK}:/agents/a1 ${at} --region ${REGION}`));
+  assert.ok(!r.calls.some(line => /^chown |tmpfs/.test(line)), "nothing of the rest of the disk to protect or give away");
+  assert.deepEqual(readFileSync(b.mounts, "utf8").split("\n").filter(line => line.includes(b.mp)).map(line => line.split(" ").slice(0, 2)), [[`${DISK}:/agents/a1[${REGION}]`, at]]);
+  const served = b.run(["serve"]);
+  assert.equal(served.status, 0, served.stderr);
+  assert.ok(served.calls.some(line => line.includes(`--mountpoint ${at} `) && line.includes(`--archil ${b.dir}/bin/shared`)));
+  const end = b.run(["checkin", "end"]);
+  assert.equal(end.status, 0, end.stderr);
+  assert.deepEqual(end.calls.filter(s => s.startsWith("shared ")).slice(-2), [`shared sync ${at}`, `shared unmount ${at}`]);
+  assert.ok(!existsSync(join(b.mp, "agents")), "the computer's folders are empty again");
+  assert.equal(b.run(["checkin"]).status, 3);
+  for (const args of [[...SHARE, "alone", "alone"], [...SHARE, "alone", "hidden=server"], [...SHARE, "readOnly=desk", "alone"]]) {
+    assert.equal((await sharedBox(t)).run(args).status, 2, args.join(" "));
+  }
 });
 
 test("a second shared mount and a busy unmount leave the first computer's disk alone", async t => {

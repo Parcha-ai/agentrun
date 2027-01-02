@@ -29,6 +29,7 @@ function settings() {
       return true;
     },
     removeIf: async (key, was) => same(key, was) && rows.delete(key),
+    all: async ({ prefix }) => [...rows].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value: structuredClone(value) })),
     agentComputerRecordText: async (id) => JSON.stringify(rows.get(`agent_computer:${id}`)),
     async moveAgentComputerRecord(id, hold, change) {
       if (JSON.stringify(rows.get(`agent_computer_hold:${id}`)) !== hold) return false;

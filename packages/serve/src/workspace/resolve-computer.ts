@@ -26,7 +26,7 @@
 // serverless exec. runShellOf reads it off a setting before anything starts (the tool plane shows bash unavailable by
 // it), and the claim's runTools takes the same rule over the computer it started.
 import { NO_SHELL_WORDS } from "../archil-settings.js";
-import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
+import { missingSettings, missingSettingsWords, type ProviderSettings, settingOptions } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
 import { archilSync, asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type CdpTarget, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SizeAsk, type SizeFit, type SyncAsked, startingImage, syncingClient, withConfiguredImage, WORKSPACE } from "@parcha/agentrun-computer";
 
@@ -304,6 +304,11 @@ function dials(entry: HereFields, options: Readonly<Record<string, unknown>>): b
   }
 }
 
+/** Whether a computer of `entry`, holding the run's folder by `folder` and made with `options`, can mount an Archil disk
+ *  itself, shared: the hosted provider's own rule for its `sharedMount` option. */
+export const mountsDisk = (entry: HereFields & { readonly sharedMount?: boolean }, folder: MountKind | undefined, options: Readonly<Record<string, unknown>>): boolean =>
+  folder === "archil" && entry.sharedMount === true && options.arch !== "arm64" && !dials(entry, options);
+
 /** The names entryHere reads of `entry`: the keys of its mountsWith, and its imageEnv. */
 const hereNames = (entry: HereFields): string[] => [...Object.values(entry.mountsWith ?? {}).filter((name): name is string => typeof name === "string"), ...(entry.imageEnv === undefined ? [] : [entry.imageEnv])];
 
@@ -411,6 +416,15 @@ export async function computerReadiness(setting: ComputerSetting, mode: 1 | 2, g
   if (host) return { refused: `This agent's computer is a ${entry!.label} ${resolved.kind}, and this server cannot run it: ${host.replace(/[.!?]+$/, "")}.` };
   if (entry && boxAllow !== undefined && networkConflict(entry.network, boxAllow, explicitNetwork)) return { refused: networkRefusal(entry.label, resolved.kind, boxAllow) };
   return { ok: true };
+}
+
+/** Whether a run's computer of `setting` can mount an Archil disk itself here, by computerReadiness's own resolve. */
+export async function computerMountsDisk(setting: ComputerSetting, given: KindRegistry, keyOf: (name: string) => Promise<string | undefined>, settings?: ProviderSettings): Promise<boolean> {
+  const registry = await registryHere(given, keyOf);
+  const resolved = await resolveComputer(setting, 2, registry, { keysOf: providerKeys(registry, keyOf), ...(settings ? { settings } : {}), answers: async () => false, launch: async () => { throw new Error("a readiness check starts no computer"); } });
+  if ("refused" in resolved) return false;
+  const entry = registry.PROVIDERS.find((one) => one.id === resolved.provider);
+  return entry !== undefined && mountsDisk(entry, resolved.folder, settingOptions(entry.id, settings ?? {}));
 }
 
 /** The run's computer started: what runTools takes (none for kind none), and its release, after the run's end. */

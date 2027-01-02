@@ -42,11 +42,11 @@ const fired = { trigger: { id: "trg_1", firing_key: "k1" } };
 const teamWake = ({ id = teamWakeId("lead"), enabled = true } = {}) => ({ id, enabled, source: { kind: "run", run: "any" }, target: { kind: "message_run", run_id: "lead" } });
 
 /** What a start gives a run to mount on a server that gives the whole disk: `triggers` the agent's, `start` the start's
- *  own options. */
-async function given({ triggers = [], start = {}, body = {}, tools = ["read"], gives = "workspace" } = {}) {
+ *  own options, `mounts` whether the run's computer can mount it. */
+async function given({ triggers = [], start = {}, body = {}, tools = ["read"], gives = "workspace", mounts = true } = {}) {
   const { deps, entry } = agentOf({ tools });
   // `triggers` an Error: they can't be read.
-  const oneFileSystem = { gives, takes: async () => true, triggers: async () => { if (triggers instanceof Error) throw triggers; return triggers; } };
+  const oneFileSystem = { gives, takes: async () => true, mounts: async () => mounts, triggers: async () => { if (triggers instanceof Error) throw triggers; return triggers; } };
   return (await prepareLaunch({ ...deps, oneFileSystem }, entry, { input: { content: "Start." }, ...body }, start)).launch;
 }
 
@@ -88,6 +88,11 @@ for (const [what, asked, mounts] of [
   });
 }
 
+test("a run whose computer can't mount the disk is given its agent's folder", async () => {
+  assert.equal((await given({ mounts: false })).oneFileSystem, "agent");
+  assert.equal((await given({ mounts: false, start: { oneFileSystem: "workspace", ownRepo: true } })).oneFileSystem, "agent");
+});
+
 test("a server that gives the agent's folder gives it whoever can reach the run", async () => {
   assert.equal((await given({ gives: "agent" })).oneFileSystem, "agent");
   assert.equal((await given({ gives: "agent", triggers: [row("webhook")], start: fired })).oneFileSystem, "agent");
@@ -95,7 +100,7 @@ test("a server that gives the agent's folder gives it whoever can reach the run"
 
 // A start that asks for the whole disk by name (`one_file_system`): the same rule, and no computer here can mount it.
 // The server itself gives nothing here, so what is given is the asking's.
-const ASKED = { gives: null, body: { one_file_system: "workspace" } };
+const ASKED = { gives: null, mounts: false, body: { one_file_system: "workspace" } };
 
 for (const [what, asked] of [
   ["whose agent's triggers can't be read", { triggers: new Error("unreadable") }],

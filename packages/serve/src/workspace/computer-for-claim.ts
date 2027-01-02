@@ -1,4 +1,8 @@
-import { withFolderRelease, releaseMode, standingKey } from "./release-folder.js";
+import { cancelled, withFolderRelease, releaseMode, standingKey } from "./release-folder.js";
+import { hasLost, noteLost } from "./lost-computers.js";
+import { watchMount } from "./mount-watch.js";
+import { agentKey } from "./paths.js";
+import { cantMountWords } from "./run-places.js";
 import { commandResultKey } from "../store/command-keys.js";
 import { carriedCommands, lostCommands, clearReasons, LEASE, noteReason, runningCommands, sendPending, watchKeptCommands, type Commands } from "./command-watch.js";
 import { heldFolderStore } from "./held-files.js";
@@ -65,6 +69,7 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { isObject } from "../validate.js";
 import { takeChoice } from "../computer-availability.js";
+import { WORKSPACE } from "@parcha/agentrun-computer";
 import type { ArchilForce, ArchilTakeOver, AttachContext, AttachedComputer, BrowserComputerProvider, BrowserSpec, CallerImage, CapacityChoice, CdpTarget, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, CreateContext, Undeleted, DaemonMethod, DaemonMethods, HelloResult, ImageSpec, MountKind, MountReadBack, PortOpen, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { accountOf, dropPin, keepStartedImage, type PinnedImage, pinImage, pinnedImage } from "../image-builds.js";
 import { archilSync, BOX_DEV_IMAGE, boxDevImageRef, boxImageRef, PROVIDERS, EPOCH_LABEL, epochOf, gpuStartingImage, isBrowserProvider, OWNER_LABEL, ownerFilter, ownerOf, releaseOlder, releaseUnheld, requestEnded, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
@@ -72,7 +77,7 @@ import { type RecordInput, type Recording, type RecordWatch, startRecording } fr
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal, NO_SCREEN_LEFT_WORDS, NO_SCREEN_WORDS, type PassingRefusal, passingRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
-import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOLDER_UNREAD_WORDS, MOUNT_LOST_WORDS, FOREIGN_MOUNTED_WORDS, FOREIGN_STAYS_WORDS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_ONE_STAYS_LONG_WORDS, LOST_ONE_STAYS_WORDS, LOST_ONE_UNSAVED_LONG_WORDS, LOST_ONE_UNSAVED_WORDS, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, OLDER_UNSAVED_WORDS, OLDER_WAITS_WORDS, RESTARTED_WORDS, UNASKED_LOSS_WORDS, UNSAVED_MOUNTED_WORDS, UNSAVED_STAYS_WORDS, waitingWords, unansweredInCallWords } from "../computer-lost.js";
+import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOLDER_UNREAD_WORDS, MOUNT_LOST_WORDS, FOREIGN_MOUNTED_WORDS, FOREIGN_STAYS_WORDS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_ONE_STAYS_LONG_WORDS, LOST_ONE_STAYS_WORDS, LOST_ONE_UNSAVED_LONG_WORDS, LOST_ONE_UNSAVED_WORDS, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, OLDER_UNSAVED_WORDS, OLDER_WAITS_WORDS, olderWaitsEnd, RESTARTED_WORDS, UNASKED_LOSS_WORDS, UNSAVED_MOUNTED_WORDS, UNSAVED_STAYS_WORDS, waitingWords, unansweredInCallWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { answerRead, callConversation, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
@@ -101,7 +106,7 @@ import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
 import { NetworkRefused } from "../computer-network.js";
 import { harnessOfBody } from "../harness.js";
-import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, shellPlaceOf, vendorNetworkOnly, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
+import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, mountsDisk, runShellOf, shellPlaceOf, vendorNetworkOnly, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.js";
 import { ClaimRelease, type Reservation } from "./claim-release.js";
@@ -226,6 +231,9 @@ export type OpenComputerView = (args: {
 
 export interface ComputerForClaimDeps {
   readonly embeddedGrant?: EmbeddedGrants;
+  /** The run has the workspace's disk (run-launch.ts oneFileSystem "workspace"): this claim's computer mounts it itself,
+   *  all of it or the agent's folder alone (run-workspace.ts RunWorkspace.wholeDisk). */
+  readonly wholeDisk?: "whole" | "alone";
   /** The server's folder mode: 1, a folder of this machine; 2, Archil. */
   readonly mode: 1 | 2;
   /** Whether this server serves its owner alone (serves-others.ts), read only when a claim's end could name the
@@ -351,6 +359,8 @@ export interface ComputerForClaimDeps {
   /** A run whose folder's last save failed keeps its sandbox for its next message (AGENTRUN_KEEP_UNSAVED_FILES). Absent: it
    *  goes with the run's end. */
   readonly keepsUnsaved?: boolean;
+  /** A test's seam: how far apart the looks at a shared mount are (mount-watch.ts MOUNT_LOOK_MS). */
+  readonly mountLookMs?: number;
   /** How long the release waits for a last copy of a synced folder it makes itself, and how long the syncs behind a
    *  command answered early may stand still (`openStillMs`). Default releaseCopy's and earlyAnswers' (synced-folder.ts). */
   readonly releaseCopy?: ReleaseCopyBounds;
@@ -447,6 +457,8 @@ export interface ComputerForClaimDeps {
  *  the live view closed ("released" when the computer goes before the run's end, "ended" at the run's end), the
  *  owner's view let go, then the computer. */
 export interface ClaimComputer {
+  /** The run has the whole disk, and for this turn its computer mounts the agent's folder alone. */
+  readonly alone?: true;
   readonly packed?: { missing: boolean };
   /** End every writer before a cancellation pack, unless this claim has no pack to make. */
   quietBeforePack?(): Promise<boolean>;
@@ -454,6 +466,9 @@ export interface ClaimComputer {
   keepCommands?(told: readonly string[]): Promise<boolean>;
   readonly carriedCommands?: () => Promise<{ expired: string[]; told: string[] }>;
   readonly missed?: { commands: string[]; words: string }[];
+  /** Commands of the run's that still ran in a kept computer this claim ended without waiting for them, by key: its
+   *  computer mounted the disk the other way than this turn's may (ComputerForClaimDeps.wholeDisk). */
+  readonly cutCommands?: readonly string[];
   readonly computer?: RunComputer;
   /** The agent's computer was not started: every tool it serves the run is set to deny (tool-gate.ts computerDenied), or
    *  an earlier claim's deny turned it off for the run (ComputerForClaimDeps.turnedOff). The run goes on without it, and
@@ -2847,7 +2862,7 @@ export async function computerForClaim(
   // `computerIntervals`: where each computer the claim makes is written, from its create to its proven delete
   // (computer-intervals.ts); absent, none is. `runners`: who is there now, read when this claim took a kept row pinned to
   // another runner and could not reach its machine (reattach): the row goes back to a runner still there.
-  store: Pick<Store, "agents" | "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "readJournal">> & { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get" | "workspace" | "launch">; readonly computerIntervals?: Store["computerIntervals"]; readonly runners?: Pick<Store["runners"], "live"> },
+  store: Pick<Store, "agents" | "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "readJournal" | "commands">> & { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get" | "workspace" | "launch">; readonly computerIntervals?: Store["computerIntervals"]; readonly runners?: Pick<Store["runners"], "live"> },
   deps: ComputerForClaimDeps,
 ): Promise<ClaimComputer> {
   // The run's disk as this claim writes the folder on it: each write refused once a later claim has taken the run (Q1).
@@ -3023,6 +3038,10 @@ export async function computerForClaim(
   };
   if (kept?.commands?.finishing) kept = await waitForCommand(kept);
   const original = kept;
+  /** Whether a computer recorded so has the disk mounted otherwise than this turn's computer is to. */
+  const otherMount = (had: { readonly sharedMount?: true; readonly alone?: true }): boolean => had.sharedMount === true && (had.alone === true) !== (deps.wholeDisk === "alone");
+  /** What the record of a computer of this claim's says of its shared mount. */
+  const mountedAs = () => ({ sharedMount: true as const, ...(deps.wholeDisk === "alone" ? { alone: true as const } : {}) });
   let previousCommands = kept?.commands;
   let interrupted: ClaimComputer["missed"];
   let carried: ReturnType<typeof carriedCommands> | undefined;
@@ -3069,7 +3088,9 @@ export async function computerForClaim(
     const options = providerOptions(entry.id, keys, deps.settings ?? {}, table);
     // The key table's own words (computer-keys.ts): serve's, naming the setting.
     if (!options.ok) throw ownWords(options.error.message);
-    return withFolderRelease(passingOn(await make({ ...options.options, ...configuration.options }, { ledger: storeLedger(store.computerLedger, entry.id), claim: { runId: launch.runId, epoch: launch.epoch }, ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }) }), deps.passOn, deps.signal), entry.id, store, launch, { log: deps.log, now, bookedUntil, mountLost: id => lostMount?.id === id });
+    // The provider's shared mount, for a run with the disk and what was kept of one, and for no other.
+    const shared = deps.wholeDisk !== undefined || original?.sharedMount ? { sharedMount: true } : {};
+    return withFolderRelease(passingOn(await make({ ...options.options, ...configuration.options, ...shared }, { ledger: storeLedger(store.computerLedger, entry.id), claim: { runId: launch.runId, epoch: launch.epoch }, ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }) }), deps.passOn, deps.signal), entry.id, store, launch, { log: deps.log, now, bookedUntil, mountLost: id => lostMount?.id === id, mounted: "sharedMount" in shared });
   };
   /** What a computer of `kind` from `entry` is made with under this claim, but its mount: the deps' spec, within what
    *  `provider` declares it makes, from the image it prepares (readyImage) or the spec's, under the claim's labels. */
@@ -3605,7 +3626,8 @@ export async function computerForClaim(
     async reattach(entry, { kind, keys, configuration, image, folder, gpu, size, volumes, persistent, signal }) {
       const ours = !persistent && !paired.some((row) => row.id === entry.id) && !(deps.launch && (deps.launches?.(entry.id) ?? true));
       const back = ours ? takeLeft(launch, launch.holder, { provider: entry.id, kind, region: regionOf(entry.id, folder), ...(folder ? { folder } : {}) }) : undefined;
-      if (back) {
+      if (back && otherMount(back)) await back.drop().catch(() => undefined);
+      else if (back) {
         const again = await leftBack(entry, back, { kind, keys, configuration, ...(image === undefined ? {} : { image }), folder, gpu, size, ...(volumes ? { volumes } : {}), signal });
         if (again) return again;
       }
@@ -4045,7 +4067,7 @@ export async function computerForClaim(
         if (!options.ok) throw new Error(options.error.message);
         const make = Object.hasOwn(deps.providers, entry.id) ? deps.providers[entry.id] : undefined;
         if (!make) throw new Error(`No provider for ${entry.id}`);
-        const provider = withFolderRelease(await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) }), entry.id, store, launch, { log: deps.log, now, bookedUntil });
+        const provider = withFolderRelease(await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) }), entry.id, store, launch, { log: deps.log, now, bookedUntil, mounted: record.sharedMount === true });
         if (await deleteKept(provider, record, mountedCommand ? mountGone(record) : undefined)) await writes.ended(entry.id, record.id);
         if (!mountedCommand && record.folder === "archil") {
           const revoke = keptMountRevoke({ verify: deps.keepsUnsaved, settings, sealedKeys: store.sealedKeys, env, sealKey, mountControl }, storeClock, secrets);
@@ -4148,6 +4170,30 @@ export async function computerForClaim(
     if (!kept.commands.saving) interrupted = [lostCommands(kept.commands)];
     await endKeptNow();
   }
+  // A computer of the agent's that is lost may still write its folder: no other one starts until it has ended.
+  if (store.settings && launch.agentId !== undefined && resolved.kind !== "none" && (await hasLost(store.settings, launch.agentId))) {
+    if (deps.waitsForOlder === false) throw unavailable(olderWaitsEnd);
+    const wait = await olderWait(store.settings, { runId: launch.runId, turn: (launch.claim as { turn?: number } | undefined)?.turn, now: now(), lost: true });
+    if (wait.first) deps.onComputerNote?.(OLDER_WAITS_WORDS);
+    // `lostWait`: past its time even a run that never worked rests (adapter-loop.ts).
+    throw Object.assign(unavailable(wait.words), { lostWait: true as const });
+  }
+  if (deps.wholeDisk) {
+    const entry = kinds.PROVIDERS.find((one) => one.id === resolved.provider);
+    if (!entry || !mountsDisk(entry, resolved.folder, settingOptions(entry.id, deps.settings ?? {}, table))) {
+      throw unavailable(cantMountWords(resolved.kind === "none" ? "the runner, with no computer of the run's own," : `its computer (a ${resolved.provider} ${resolved.kind})`));
+    }
+  }
+  // A computer kept with the other mount isn't used: it ends, saved first, and is gone before another starts. What still
+  // runs in it is ended with it, and said as any command is whose computer was lost.
+  let cutCommands: readonly string[] | undefined;
+  if (kept && otherMount(kept)) {
+    const old = kept;
+    if (old.commands && !old.commands.saving) cutCommands = lostCommands(old.commands).commands;
+    await endKeptNow();
+    const row = await readKept(store.settings!, launch.runId);
+    if (row?.id === old.id && !row.ended) throw unavailable("The previous computer is still releasing the run's folder.");
+  }
   if (resolved.kind === "none") return { computer: undefined, release: noop, ...(interrupted ? { missed: interrupted } : {}) };
   // The program its provider runs on this machine (the phone's adb) is checked before anything is rented.
   const hostRefusal = resolved.provider ? deps.hostWhy?.(resolved.provider) : undefined;
@@ -4212,6 +4258,29 @@ export async function computerForClaim(
     throw error;
   }
   const computer = started.computer;
+  let unwatch: (() => void) | undefined;
+  // A run whose computer mounts the disk: one whose mount is gone is lost, its disk user taken back and it ended.
+  if (deps.wholeDisk && launch.agentId !== undefined && store.settings) {
+    const agentId = launch.agentId, settings = store.settings, cwd = `${WORKSPACE}/${agentKey(agentId)}`;
+    unwatch = watchMount({
+      ...(deps.mountLookMs === undefined ? {} : { everyMs: deps.mountLookMs }),
+      look: async () => {
+        if (keepable?.kind !== "sandbox" || lettingGo) return undefined;
+        const answer = await (keepable.computer as ProviderComputer & { readonly client: ComputerClient }).client.call("files.stat", { path: cwd }, { signal: AbortSignal.timeout(10_000) });
+        return answer.ok ? true : answer.error.code === "stale" ? false : undefined;
+      },
+      reaches: async () => deps.workspace.list(".").then(() => true, () => false),
+      gone: async () => {
+        const lost = keepable;
+        if (!lost || lettingGo) return;
+        const ref = lost.computer.ref;
+        await noteLost(settings, { agentId, runId: launch.runId, startedAt: launch.startedAt, provider: lost.entry, id: ref.id, since: now(), gone: true });
+        await deps.revokeMount?.().catch(() => undefined);
+        (deps.log ?? stderrLog)(`run ${launch.runId}: the shared disk is no longer mounted in its computer ${ref.name}, so it is ended with no save`);
+        await lost.provider.release(ref, "delete", { withoutSave: true });
+      },
+    });
+  }
   // What the agent needs its sandbox to have (computer.needs): asked of the box it started, before anything of the run
   // reaches a model. A box that lacks one, or that could not be asked, is let go and the run ends in words: never a run on
   // a box without what its work needs.
@@ -4343,6 +4412,7 @@ export async function computerForClaim(
   };
   const release = (why: ViewEnd = "released", beforeLetGo?: BeforeLetGo): Promise<void> => {
     carried?.stop();
+    unwatch?.();
     return letGo(why, beforeLetGo);
   };
   // A park keeps the desktop, phone or sandbox this claim made or took back, while the claim still holds it (park(): one its
@@ -4429,7 +4499,7 @@ export async function computerForClaim(
         const disk = resolved.folder === "archil" ? keeps.disk ?? deps.mountDisk?.() : undefined;
         if (commands && resolved.folder === "archil" && !disk) return undefined;
         const region = regionOf(keeps.entry, resolved.folder);
-        const row = await keepKept(settings, launch.runId, { commands, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + ms, ...(started.sharedMount ? { sharedMount: true as const } : {}), ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(keeps.kind === "sandbox" ? { daemon: daemons.get(ref.id) ?? keeps.provider.version, methods: KEPT_METHODS } : {}), ...(handover ? { from: handover.holder } : keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt, ...stillUntold(keeps.computer) }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
+        const row = await keepKept(settings, launch.runId, { commands, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + ms, ...(started.sharedMount ? mountedAs() : {}), ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(keeps.kind === "sandbox" ? { daemon: daemons.get(ref.id) ?? keeps.provider.version, methods: KEPT_METHODS } : {}), ...(handover ? { from: handover.holder } : keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt, ...stillUntold(keeps.computer) }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
         if (row && leftAtPark) {
           const why = await noteLeft(row).catch(() => "store_failed");
           sayUnsaved(why);
@@ -4482,6 +4552,9 @@ export async function computerForClaim(
     const keeps = closing.available(keepsNow());
     if (!settings || !keeps || launch.agentId === undefined) return "nothing_to_keep";
     if (keeps.kind !== "sandbox" || resolved.folder === undefined || resolved.folder === "bind") return "not_a_sandbox";
+    // A cancelled run whose computer mounts the disk has one try to save, made as the computer is let go.
+    const row = started.sharedMount ? await runs?.get(launch.runId) : undefined;
+    if (row && (await cancelled(store, row))) return "cancelled";
     // Its usage is final only once its computers have ended, and its next message waits for that.
     if (await liveUsage()) return "live_usage";
     const made = (await store.computerIntervals?.forRun(launch.runId))?.find((one) => one.provider === keeps.entry && one.providerId === keeps.computer.ref.id);
@@ -4635,6 +4708,7 @@ export async function computerForClaim(
       },
     } : {}),
     ...(paired.some((row) => row.id === resolved.provider) ? { paired: true as const } : {}),
+    ...(deps.wholeDisk === "alone" ? { alone: true as const } : {}),
     ...(keepsKind ? { keeps: keepsKind } : {}),
     ...(takenBack === undefined ? {} : beside || (takenUnsaved && resolved.folder === "archil") ? { savedBeside: takenBack } : folderHeld.whole ? { savedWhole: takenBack } : {}),
     ...(meter ? { settle: async () => {
@@ -4646,6 +4720,7 @@ export async function computerForClaim(
     ...(lazy || keepable ? { size: keptSize(store, launch.runId, () => keepable && { entry: keepable.entry, id: keepable.computer.ref?.id }) } : {}),
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal, deps.onSandbox) } : {}),
     release,
+    ...(cutCommands ? { cutCommands } : {}),
     ...(interrupted ? { missed: interrupted } : result && result.started === launch.startedAt ? { missed: [{ commands: result.commands, words: result.words }] } : {}),
     ...(launch.commandSeconds ? { keepCommands } : {}),
     ...(launch.commandSeconds && resolved.folder === "sync" ? { copyAfterCommands: async () => {
@@ -4744,7 +4819,7 @@ export async function computerForClaim(
           await revoke();
         }
       };
-      leaveComputer({ runId: launch.runId, server: launch.server, startedAt: launch.startedAt, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(started.sharedMount ? { sharedMount: true as const } : {}), ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(daemons.has(ref.id) ? { daemon: daemons.get(ref.id)! } : {}), ...stillUntold(keeps.computer), drop }, undefined, deps.log ?? stderrLog);
+      leaveComputer({ runId: launch.runId, server: launch.server, startedAt: launch.startedAt, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(started.sharedMount ? mountedAs() : {}), ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(daemons.has(ref.id) ? { daemon: daemons.get(ref.id)! } : {}), ...stillUntold(keeps.computer), drop }, undefined, deps.log ?? stderrLog);
       return true;
     },
     async park(cause: ParkCause, beforeLetGo?: BeforeLetGo, cut?: AbortSignal): Promise<boolean> {

@@ -49,6 +49,21 @@ const endsReadIn = (entry: Row): readonly string[] => {
   return entry.kind === KINDS.turnEnd ? ((entry.data as TurnRecordData).endsRead ?? []) : [];
 };
 
+/** The command the run's process `id` was last started with, as the journal shows its start; none where it shows no start. */
+export function startedCommand(entries: readonly Row[], id: string): string | undefined {
+  const { ran, args } = toolCalls(entries, "bash_background");
+  let found: string | undefined;
+  for (const entry of entries) {
+    const end = entry.kind === KINDS.callEnd ? entry.data as CallEndData : undefined;
+    const result = entry.kind === "pi.tool-result" ? (entry.model as { toolCallId: string; content?: { text?: string }[] }[])?.[0] : undefined;
+    const call = end?.callId ?? result?.toolCallId;
+    if (!call || !ran.has(call) || /^Started background process (\d+)\b/.exec(String(end?.output ?? result?.content?.[0]?.text))?.[1] !== id) continue;
+    const command = (args.get(call) as { command?: unknown } | undefined)?.command;
+    if (typeof command === "string") found = command;
+  }
+  return found;
+}
+
 /** The keys of the processes the journal shows told (by the runner's own text, or by a tool's answer), those a person
  *  stopped (`stopped`, by key; one not in `told` is still to be said, computer-notes.ts), whether it shows a
  *  background start at all (a look is due), and whether a start's answer since the run's last end said that its end is told

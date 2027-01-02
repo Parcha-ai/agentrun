@@ -15,7 +15,7 @@ import { fencedStore, FINAL_SYNC_MS, type FolderStore } from "./synced-folder.js
 export type KeptSaved = "saved" | "not_saved" | "taken_back" | "none";
 export interface KeptSaveDeps {
   readonly store: { readonly agents?: Pick<Store["agents"], "get">; readonly settings: KeptSettings; readonly triggers?: Pick<Store["triggers"], "list" | "pending" | "wakesAtHost">; readonly runs: Pick<Store["runs"], "get" | "folderSavedAfterEnd" | "endKeptSave">; readonly sealedKeys: Pick<Store["sealedKeys"], "clock">; readonly runners?: Pick<Store["runners"], "live"> };
-  readonly providerOf: (id: string, region?: string) => Promise<ComputerProvider | undefined>;
+  readonly providerOf: (id: string, region?: string, /** The kept computer mounts a shared disk: its provider is made to take one. */ shared?: true) => Promise<ComputerProvider | undefined>;
   readonly folderOf: (run: RunRow) => Promise<FolderStore | undefined>;
   readonly redactFor: (runId: string, sealed: Uint8Array | null) => Promise<Redact | undefined>;
   readonly revokeMount?: KeptMountRevoke;
@@ -86,9 +86,9 @@ async function saveKept(deps: KeptSaveDeps, runId: string, bounds: Bounds, of: (
 async function saveOut(deps: KeptSaveDeps, run: RunRow, kept: Kept, withinMs: number, filesUntil: number, bounds: Bounds, why: (words: string) => void): Promise<KeptSaved> {
   const { settings, runs, sealedKeys } = deps.store, { id: runId, agentId, epoch } = run;
   if (kept.runner !== undefined && !keptBy(kept, deps.self)) return why("another_runner"), "not_saved";
-  const made = await deps.providerOf(kept.provider, kept.region);
+  const made = await deps.providerOf(kept.provider, kept.region, kept.sharedMount);
   if (!made) return why("no_provider"), "not_saved";
-  const provider = withFolderRelease(recordedDaemon(made, kept.id, kept.methods === KEPT_METHODS ? kept.daemon : undefined), kept.provider, deps.store, { runId, startedAt: run.startedAt }, { log: deps.log });
+  const provider = withFolderRelease(recordedDaemon(made, kept.id, kept.methods === KEPT_METHODS ? kept.daemon : undefined), kept.provider, deps.store, { runId, startedAt: run.startedAt }, { log: deps.log, mounted: kept.sharedMount === true });
   const until = ownUntil(kept), row = await takeForSave(settings, runId, kept, deps.self);
   if (!row) return saveKept(deps, runId, bounds, () => {}, why);
   const cut = new AbortController(), stopped = (): void => cut.abort(new Error("the save was given up"));

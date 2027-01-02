@@ -484,12 +484,12 @@ test("the desktop step installs and checks every app the linux-desktop suite ope
   }
 });
 
-test("the default box recipe's hash is 0a2146b3193f: a recipe change is a box bump, a new image and snapshot of that name", async () => {
+test("the default box recipe's hash is c72935943b0c: a recipe change is a box bump, a new image and snapshot of that name", async () => {
   // Another image (media/, documents/) is a recipe of its own; nothing it adds moves this one. A change here names a new
   // ghcr.io/parcha-ai/agentrun-box:<hash> (the release's box job publishes it), a new Daytona snapshot
   // agentrun-box-<hash> (box/build-daytona.py) for AGENTRUN_DAYTONA_SNAPSHOT, and relays/cloudflare/wrangler.json's image.
   const { recipeHash } = await import("../box/recipe.mjs");
-  assert.equal(recipeHash(), "0a2146b3193f");
+  assert.equal(recipeHash(), "c72935943b0c");
 });
 
 test("the shared amd64 client is pinned and extracted separately, with upgrades off even under sync-serve", () => {

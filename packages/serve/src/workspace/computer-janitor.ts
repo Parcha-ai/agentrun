@@ -47,7 +47,7 @@
 // id, never by its run: it goes only when its agent no longer wants it (ownerGoneOf: gone, archived, or no longer
 // persistent on that provider), never by a deadline. Without the store's settings and agents, none is this server's.
 import { watchCommandsAt } from "../store/command-wake.js";
-import { withFolderRelease, releaseMode, sweepStanding } from "./release-folder.js";
+import { withFolderRelease, releaseMode, standsUntil, sweepStanding } from "./release-folder.js";
 import timers from "node:timers/promises";
 import { createHash } from "node:crypto";
 // Without the store's settings this server has no id, so no run's computer is this server's either, and none is ended.
@@ -68,11 +68,12 @@ import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptPastEnd
 import { MOUNT_TTL_MS } from "./archil-claim.js";
 import { sweepOffload } from "./offload-computer.js";
 import { storeLedger } from "./computer-ledger.js";
-import { type MountRevokeStart, sweepMountRevokes } from "./mount-revoke-left.js";
+import { type MountRevokeStart, leaveMountRevokeWhileStands, sweepMountRevokes } from "./mount-revoke-left.js";
 import { providerKeys } from "./resolve-computer.js";
 import { intervalWrites } from "./computer-intervals.js";
 import { redactedProviderText } from "./provider-error-words.js";
-import { type KeptSaveDeps, startKeptSaves } from "./kept-save.js";
+import { type KeptSaveDeps, SAVE_NOW_MS, startKeptSaves } from "./kept-save.js";
+import { sweepLostComputers } from "./lost-sweep.js";
 import { runFolderStore } from "./server-run-workspace.js";
 import { launchValuesOf } from "../launch-values.js";
 import { releaseBoundMs } from "../runner/loop-contract.js";
@@ -81,6 +82,7 @@ import { storeSecrets } from "../runner/store-secrets.js";
 
 /** How often the janitor sweeps after its first sweep at the runner's start. */
 export const JANITOR_EVERY_MS = 10 * 60_000;
+const LOST_EVERY_MS = 15_000;
 /**
  * How far past its deadline a run's computer must be before this server ends one of its own whose run it no longer has,
  * or counts one it leaves (pastRunDeadline): 15 minutes. The deadline label may have been written by another machine's
@@ -753,6 +755,9 @@ export function keptMountRevoke(deps: {
   readonly log?: (line: string) => void;
 }, now: () => Promise<number>, secrets?: Set<string>): (runId: string, kept: Pick<Kept, "epoch" | "until" | "disk" | "region">, signal?: AbortSignal) => Promise<void> {
   return async (runId, kept, signal) => {
+    // A computer that stands for a failed save keeps its disk user for the next try, at most until its deadline.
+    const stands = kept.disk === undefined ? undefined : await standsUntil(deps.settings, runId, await now());
+    if (stands !== undefined) return leaveMountRevokeWhileStands(deps.settings, runId, { epoch: kept.epoch, disk: kept.disk!, ...(kept.region ? { region: kept.region } : {}), until: stands });
     const { disk } = kept;
     if (disk === undefined) {
       if ("commands" in kept && kept.commands) throw new Error("The mounted computer has no recorded disk.");
@@ -778,12 +783,12 @@ export function keptMountRevoke(deps: {
 
 /** The provider a kept row names, made with this server's keys; undefined where this server can't make it. */
 export const keptProviders = (deps: Pick<JanitorDeps, "computers" | "env" | "sealKey"> & { readonly store: Pick<Store, "computerLedger" | "sealedKeys"> & Partial<Pick<Store, "settings">> }, secrets?: Set<string>) =>
-  async (id: string, region?: string): Promise<ComputerProvider | undefined> => {
+  async (id: string, region?: string, shared?: true): Promise<ComputerProvider | undefined> => {
     const { computers, store } = deps;
     const make = Object.hasOwn(computers.providers, id) ? computers.providers[id] : undefined;
     if (!make || !computers.kinds.PROVIDERS.some((entry) => entry.id === id)) return undefined;
     const options = await cleanupProviderOptions(id, region, deps, key => secrets?.add(key));
-    return options.ok ? make(options.options, { ledger: storeLedger(store.computerLedger, id) }) : undefined;
+    return options.ok ? make(shared ? { ...options.options, sharedMount: true } : options.options, { ledger: storeLedger(store.computerLedger, id) }) : undefined;
   };
 
 function keptSaveDeps(deps: JanitorDeps): KeptSaveDeps | undefined {
@@ -1052,6 +1057,13 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
   const saving = deps.computers.keepsUnsaved ? keptSaveDeps(deps) : undefined;
   const saves = saving && startKeptSaves({ ...saving, sweep: (runId) => sweepKeptComputers({ ...deps, leftStart, only: runId }, new Set()) });
   void saves?.look();
+  // A lost computer holds its agent's runs up, so its end is asked for far more often than the providers are swept.
+  let asking: Promise<unknown> | undefined;
+  const { store: at } = deps;
+  const askLost = () => at.settings && (asking ??= sweepLostComputers({ store: { ...at, settings: at.settings }, providerOf: keptProviders(deps), server: () => serverIdOf({ settings: at.settings! }), saveMs: SAVE_NOW_MS, log: deps.log })
+    .catch(() => deps.log("the lost computers could not be asked to end: the next pass tries again")).finally(() => void (asking = undefined)));
+  const askedLost = setInterval(() => void (cut.signal.aborted || askLost()), LOST_EVERY_MS);
+  askedLost.unref();
   // The server can share its store notifications with this runner. Do not queue
   // a request to stop at once behind a sweep already waiting for the very same save.
   const notified = async (runId: string) => {
@@ -1077,6 +1089,7 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
       if (unsubscribe) unsubscribe();
       cut.abort();
       clearInterval(timer);
+      clearInterval(askedLost);
       clearTimeout(wake);
       const saved = saves?.close();
       if (!running) return saved;

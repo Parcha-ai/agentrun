@@ -31,13 +31,14 @@ const sinceOf = (kept: unknown, turn: number | undefined): number | undefined =>
 type Waiting = { readonly runId: string; readonly turn: number | undefined; readonly now: number };
 
 /** What a run fails its start with while its last computer stands: the words of a wait, or of the run's end once the turn
- *  has waited its time. `first`: this try began the wait. */
-export async function olderWait(settings: Pick<Settings, "get" | "put">, { runId, turn, now, unsaved }: Waiting & { unsaved?: boolean }): Promise<{ readonly words: string; readonly first: boolean }> {
+ *  has waited its time. `first`: this try began the wait. `lost`: what stands is a computer of the agent's that does not
+ *  answer (lost-computers.ts), which the run's read says (computer_wait). */
+export async function olderWait(settings: Pick<Settings, "get" | "put">, { runId, turn, now, unsaved, lost }: Waiting & { unsaved?: boolean; lost?: boolean }): Promise<{ readonly words: string; readonly first: boolean }> {
   const key = olderComputerKeyOf(runId);
-  const row = await settings.get(key) as { unsaved?: boolean } | undefined;
+  const row = await settings.get(key) as { unsaved?: boolean; lost?: boolean } | undefined;
   const since = sinceOf(row, turn);
-  if (since === undefined || !!row?.unsaved !== !!unsaved) {
-    await settings.put(key, { since: since ?? now, ...(turn === undefined ? {} : { turn }), ...(unsaved ? { unsaved } : {}) });
+  if (since === undefined || !!row?.unsaved !== !!unsaved || !!row?.lost !== !!lost) {
+    await settings.put(key, { since: since ?? now, ...(turn === undefined ? {} : { turn }), ...(unsaved ? { unsaved } : {}), ...(lost ? { lost } : {}) });
   }
   const over = since !== undefined && now - since >= OLDER_WAIT_MS;
   return { words: over ? (unsaved ? olderUnsavedEnd : olderStaysEnd) : olderWaitsEnd, first: since === undefined };
