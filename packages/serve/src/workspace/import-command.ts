@@ -21,8 +21,7 @@ export function importCommand(input: object, records: Records = {}): string {
   return `env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -I -c ${quote(program(records))} ${ARCHIL_TOOL_UID} ${encoded} 2>/dev/null`;
 }
 
-// Keep the ordinary two-mount program byte for byte. Select roots here so
-// every layout uses the same validation, fingerprints, rename and read-back.
+// Select roots here so every layout uses the same validation, fingerprints, rename and read-back.
 function program({ source, target }: Records) {
   const src = source === undefined ? "src" : "record_src";
   const read = source === undefined ? "src" : "(record_src if path == sync else src)";
@@ -42,6 +41,7 @@ uid = int(sys.argv[1])
 args = json.loads(zlib.decompress(base64.b64decode(sys.argv[2])))
 part, cursor, sync = args["part"], args["cursor"], args["sync"]
 apply = "allow" in args
+preview = args["dry"] and not apply
 clean = bool(args.get("clean"))
 write = apply and not args["dry"]
 assert not (write and args["sourceOnly"])
@@ -58,6 +58,12 @@ def encode(path):
 after = decode(cursor).split("/") if cursor else []
 left = collections.Counter()
 cleanup = set(args.get("cleanup", []))
+packed = args.get("hidden", "")
+hidden = {packed[i:i+16] for i in range(0, len(packed), 16)}
+
+def staged_name(path):
+    return path in cleanup or (hidden and hashlib.sha256(os.fsencode(path)).hexdigest()[:16] in hidden)
+
 counts = {k: dict(count=0, bytes=0) for k in ("file", "link", "folder")}
 start = time.monotonic()
 seconds = min(args["budget"] / 1000, args["until"] / 1000 - time.time())
@@ -68,8 +74,8 @@ def expire(signum, frame):
 
 signal.signal(signal.SIGALRM, expire)
 
-def remaining():
-    seconds = deadline - time.monotonic()
+def remaining(end=None):
+    seconds = (deadline if end is None else end) - time.monotonic()
     if seconds <= 0:
         raise TimeoutError()
     return seconds
@@ -195,7 +201,7 @@ def walk(root, path, source_side):
     first = bisect.bisect_left(children, after[len(parts)]) if ancestor and len(parts) < len(after) else 0
     for name in children[first:]:
         child = path + "/" + name
-        if source_side or child not in cleanup:
+        if source_side or not staged_name(child):
             yield from walk(root, child, source_side)
 
 # Merge in component order. A path occupies one position whether missing or installed.
@@ -383,42 +389,57 @@ if not apply and not cursor:
             if name not in (${quoted(importNames.run)}):
                 left[encode(name)] += 1
 
-# Budget the uncompressed JSON of the write command, including prior temporary
-# names, cursor, each path, both identities and its staging name.
-if not apply:
-    plan, failed, last, more = [], {}, cursor, False
-    used = len(json.dumps([part, cursor, args["cleanup"]]))
+# Estimate the deflated permit map, including a fresh staging name per
+# change. The server knows which replacements are allowed and fits the
+# actual command. Equal entries only take space in this reply.
+summary = left.copy()
+def plan():
+    entries, last, more = [], cursor, False
+    compressor = zlib.compressobj()
+    used = len(compressor.compress(json.dumps([cursor, args["cleanup"], packed], ensure_ascii=False).encode()))
+    reply_bytes = len(json.dumps(summary))
     for path, s, both in inventory():
-        cost = len(json.dumps(path)) + 208
-        if last != cursor and (used + cost > 42000 or time.monotonic() >= deadline - 1):
+        if last != cursor and (used >= 40000 or reply_bytes >= 3 * 1024 * 1024 or time.monotonic() >= deadline - 1):
             more = True
             break
-        used += cost
         if s is None or isinstance(s, str) or kind(s) == "folder":
             last = encode(path)
             continue
         try:
             signal.setitimer(signal.ITIMER_REAL, remaining())
-            wanted = fingerprint(${read} + "/" + path, s, True, sync_body(s) if path == sync else None)
-            plan.append([path, identity(wanted), identity(target(path))])
+            wanted = identity(fingerprint(${read} + "/" + path, s, True, sync_body(s) if path == sync else None))
+            old = identity(target(path))
         except TimeoutError:
             if last != cursor:
                 more = True
                 break
-            failed[path] = "timeout"
+            wanted, old = None, "timeout"
         except (OSError, ValueError, RecursionError):
-            failed[path] = "read"
+            wanted, old = None, "read"
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
+        entry = [path, wanted, old]
+        entries.append(entry)
+        reply_bytes += len(json.dumps(entry)) + 2
+        if wanted != old:
+            permit = entry + [".import-" + os.urandom(16).hex()] if wanted else entry
+            used += len(compressor.compress(json.dumps(permit, ensure_ascii=False).encode()))
         last = encode(path)
-    answer(plan=plan, last=last, more=more, failed=failed, omitted=left)
+    answer(plan=entries, last=last, more=more, omitted=summary)
+
+if not apply and not preview:
+    plan()
+
+class Replan(Exception):
+    pass
 
 refused, different, written, installed, folders = {}, {}, [], [], {}
 temporary_modes = {}
 programs, extra = 0, 0
 overlap = dict(count=0, same=True)
-limit = decode(args["last"]).split("/") if args["last"] else []
-last, more = cursor, args["more"]
+limit = decode(args["last"]).split("/") if args.get("last") else []
+last, more = cursor, args.get("more", False)
+stop = min(start + 25, deadline - 1) if preview else deadline - 2
 
 def refuse(path, timed_out=False):
     message = json.dumps(path)
@@ -436,6 +457,14 @@ def copy(path, s):
     if old and old[0] != "blocked" and path != sync:
         overlap["count"] += 1
         overlap["same"] &= old == wanted
+    if preview:
+        if old and old != wanted:
+            # Replan from the original cursor. Only the server knows which
+            # differences belong to this move.
+            raise Replan()
+        if not old:
+            different[path] = True
+        return
     if wanted[0] == "folder":
         if old and old[0] != "folder":
             refuse(path)
@@ -469,10 +498,10 @@ def copy(path, s):
         written.append(path)
 
 for path, s, both in inventory():
-    if args["last"] != sync and (path == sync or path.split("/") > limit):
+    if apply and args["last"] != sync and (path == sync or path.split("/") > limit):
         last = args["last"]
         break
-    if last != cursor and time.monotonic() >= deadline - 2:
+    if last != cursor and time.monotonic() >= stop:
         more = True
         break
     previous, last = last, encode(path)
@@ -486,13 +515,20 @@ for path, s, both in inventory():
             extra += 1
         continue
     k = kind(s)
-    if path in args["failed"]:
+    if apply and path in args["failed"]:
         refuse(path, args["failed"][path] == "timeout")
     else:
         before = overlap.copy()
         try:
-            signal.setitimer(signal.ITIMER_REAL, remaining())
+            end = min(start + 25, deadline) if preview and previous != cursor else deadline
+            signal.setitimer(signal.ITIMER_REAL, remaining(end))
             copy(path, s)
+        except Replan:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            # The plan reads from the cursor again, with the time of a plan that starts now.
+            seconds = args["until"] / 1000 - time.time()
+            deadline = time.monotonic() + min(35, seconds / 2) - 1
+            plan()
         except (TimeoutError, subprocess.TimeoutExpired):
             # A later file gets the full budget at the start of the next page.
             if previous != cursor:
@@ -510,7 +546,8 @@ for path, s, both in inventory():
     programs += int(k == "file" and bool(s.st_mode & 0o111))
 
 else:
-    last = args["last"]
+    if apply:
+        last = args["last"]
 
 # A later page can change a parent folder's time.
 if write and cursor:

@@ -67,7 +67,7 @@ export class ImportDisk extends FakeArchilDisk {
       command = command.replaceAll("/mnt/archil/" + name, folder);
     }
     // Give the import command its full page budget before the test stops the shell.
-    const { stdout, stderr, status } = spawnSync("/bin/sh", ["-c", this.beforeRun?.(command) ?? command], { encoding: "utf8", env: {}, timeout: 120_000 });
+    const { stdout, stderr, status } = spawnSync("/bin/sh", ["-c", this.beforeRun?.(command) ?? command], { encoding: "utf8", env: {}, maxBuffer: 4 * 1024 * 1024, timeout: 120_000 });
     return { exitCode: status, stdout, stderr };
   }
 }
