@@ -25,6 +25,7 @@ import { readLaunchBody } from "../dist/run-launch.js";
 import { armed, fakeClock, until } from "./trigger-support.mjs";
 import { serve, withEnv } from "./support.mjs";
 
+const smallLimit = 8 * 1024 * 1024;
 const KEY = "fake-archil-account-key-0007";
 const REGION = "aws-us-east-1";
 const SCOPED = randomBytes(24).toString("hex");
@@ -440,6 +441,7 @@ test("folder mode: a later page keeps an existing private parent of a copied fil
   await reserve();
   const folder = join(dest, "home/docs");
   for (const name of ["a", "b"]) put(src, "home/docs/" + name, name);
+  truncateSync(join(src, "home/docs/b"), smallLimit + 1);
   chmodSync(join(src, "home/docs"), 0o755);
   mkdirSync(folder, { recursive: true });
   chmodSync(folder, 0o700);
@@ -897,6 +899,7 @@ test("a failed file and an expired copy are refused individually while later fil
   const { src, dest, put, send, reserve, to } = await folders(t);
   await reserve();
   for (const path of ["large", "malformed", "ok"]) put(src, "home/" + path, "abc");
+  for (const name of ["large", "malformed"]) truncateSync(join(src, "home", name), smallLimit + 1);
   to.beforeRun = (command) => command.replace("import base64,", `import subprocess
 run = subprocess.run
 def limited(argv, **kwargs):
@@ -1087,9 +1090,8 @@ for (const pass of ["planning", "writing"]) {
     put(src, "home/b", "second");
     chmodSync(join(src, "home/b"), 0o755);
     // Advance the clock on the first file. The next file needs more time than remains.
-    to.beforeRun = (command) => command.replace("import base64,", `import os, subprocess, time
-open_file = os.open
-run = subprocess.run
+    to.beforeRun = (command) => command.replace("import base64,", `import os, shutil, signal, time
+open_file, copy_file = os.open, shutil.copyfileobj
 def slow_read(path, *a, **kw):
     if not apply and "${pass}" == "planning":
         if path.endswith("/a"):
@@ -1097,15 +1099,14 @@ def slow_read(path, *a, **kw):
         if path.endswith("/b") and remaining() < 10:
             raise TimeoutError()
     return open_file(path, *a, **kw)
-def slow_copy(argv, **kw):
+def slow_copy(*a, **kw):
     if "${pass}" == "writing":
-        if argv[-2].endswith("/a"):
-            time.monotonic = lambda: deadline - 5
-        if argv[-2].endswith("/b") and kw["timeout"] < 10:
-            raise subprocess.TimeoutExpired("cp", kw["timeout"])
-    return run(argv, **kw)
+        if signal.getitimer(signal.ITIMER_REAL)[0] < 10:
+            raise TimeoutError()
+        time.monotonic = lambda: deadline - 5
+    return copy_file(*a, **kw)
 os.open = slow_read
-subprocess.run = slow_copy
+shutil.copyfileobj = slow_copy
 import base64,`);
     const first = await send({});
     assert.equal(first.status, 200, first.text);
@@ -1708,7 +1709,7 @@ test("automatic import: two agents of one disk go each to the workspace its own 
   }
 });
 
-const journalLimit = 8 * 1024 * 1024;
+const journalLimit = 3 * 1024 * 1024;
 const journalFile = "home/café";
 async function sizedJournal(t, excess = 0) {
   const agent = randomUUID();
@@ -1723,7 +1724,7 @@ async function sizedJournal(t, excess = 0) {
   const bytes = Buffer.byteLength(JSON.stringify({ held, pending, cleanup: [] }));
   held.unrelated = "a".repeat(journalLimit + excess - bytes);
   await env.store.settings.put(key, { held });
-  return { ...env, key };
+  return { ...env, key, pending };
 }
 
 test("move journal accepts a pending page exactly at the serialized byte limit", async (t) => {
@@ -1781,6 +1782,70 @@ test("move journal lets an interrupted page retry over the limit and remove its 
   assert.equal(readFileSync(join(dest, journalFile), "utf8"), "data");
 });
 
+test("a move continues across two full journals and finishes equal to its source", async t => {
+  const { src, dest, put, send, reserve, to, store } = await folders(t);
+  await reserve();
+  for (const name of ["a", "b", "c"]) put(src, "home/" + name, name);
+  symlinkSync("a", join(src, "home/link"));
+  let cursor = "";
+  for (const [move_id, last, next] of [["first", "a", "b"], ["second", "b", "c"]]) {
+    to.beforeRun = expireAt(next, undefined, cursor);
+    const page = await send({ move_id, cursor });
+    assert.equal(page.body.next, "home/" + last, page.text);
+    assert.equal(page.body.written, 1);
+    cursor = page.body.next;
+    to.beforeRun = undefined;
+
+    // Stand in for earlier completed pages, leaving too little room for the next permit.
+    const [{ key, value }] = await store.settings.all({ prefix: "archil.import-move." });
+    value.held.unrelated = "";
+    value.held.unrelated = "a".repeat(journalLimit - Buffer.byteLength(JSON.stringify(value)));
+    await store.settings.put(key, value);
+    const full = await send({ move_id, cursor });
+    assert.equal(full.status, 412, full.text);
+    assert.equal(full.body.error.details.reason, "import_move_full");
+    assert.equal(existsSync(join(dest, "home", next)), false);
+    assert.equal((await send({ move_id, close: true })).body.closed, true);
+    assert.equal(await store.settings.get(key), undefined);
+  }
+  const last = await send({ move_id: "third", cursor });
+  assert.equal(last.body.done, true, last.text);
+  assert.equal(last.body.written, 2);
+  const check = await send({ move_id: "third", dry: true });
+  assert.equal(check.body.same, true, check.text);
+  assert.equal(check.body.extra, 0);
+  assert.deepEqual(check.body.overlap, { count: 5, same: true });
+});
+
+test("an older move journal above the limit finishes its interrupted page before close and continuation", async t => {
+  const { send, src, dest, put, store, key, pending, to } = await sizedJournal(t, 1024);
+  const interrupted = { ...await store.settings.get(key), pending, cleanup: [] };
+  assert.ok(Buffer.byteLength(JSON.stringify(interrupted)) > journalLimit);
+  await store.settings.put(key, interrupted);
+  const staged = join("home", pending[journalFile][2]);
+  put(dest, staged, "da");
+  put(src, "home/next", "more");
+  to.beforeRun = expireAt("next");
+  const retry = await send({});
+  assert.equal(retry.body.next, journalFile, retry.text);
+  assert.equal(retry.body.written, 1);
+  assert.equal(existsSync(join(dest, staged)), false);
+  assert.equal(readFileSync(join(dest, journalFile), "utf8"), "data");
+  assert.equal((await store.settings.get(key)).pending, undefined);
+  to.beforeRun = undefined;
+  const cursor = retry.body.next;
+  const full = await send({ cursor });
+  assert.equal(full.status, 412, full.text);
+  assert.equal(full.body.error.details.reason, "import_move_full");
+  assert.equal((await send({ close: true })).body.closed, true);
+  assert.equal(await store.settings.get(key), undefined);
+  const last = await send({ move_id: "next", cursor });
+  assert.equal(last.body.done, true, last.text);
+  assert.equal(last.body.written, 1);
+  assert.equal(readFileSync(join(dest, "home/next"), "utf8"), "more");
+  assert.equal((await send({ move_id: "next", dry: true })).body.same, true);
+});
+
 const OWN = "dsk-00000000000000e1";
 const automatic = { from_disk: undefined, part: undefined };
 
@@ -1797,7 +1862,7 @@ async function splitAgent(t) {
 }
 
 test("the import command keeps its exact text", () => {
-  assert.equal(createHash("sha256").update(importCommand({})).digest("hex"), "cb9f49b5af77102503463bcb2762be3e0c0c859bd9bde8e56456dedadcf5b061");
+  assert.equal(createHash("sha256").update(importCommand({})).digest("hex"), "9f81b5fa16680cf30b2d76dad0a9255de9f364faddac20fec0729cb255135fe3");
 });
 
 async function preview(t) {
@@ -3334,14 +3399,225 @@ test("an import by id binds a source listing cursor even without a workspace dis
 });
 
 // Advance the mount's clock while listing an entry, before it is counted.
-const expireAt = (name, seconds) => command => command.replace("import base64,", `import os, time
+const expireAt = (name, seconds, after = "") => command => command.replace("import base64,", `import os, time
 lstat = os.lstat
 def slow(path, *a, **kw):
-    if not apply and not cursor and path.endswith("/${name}"):
+    if not apply and cursor == "${after}" and path.endswith("/${name}"):
         time.monotonic = lambda: ${seconds ? "start + " + seconds : "deadline"}
     return lstat(path, *a, **kw)
 os.lstat = slow
 import base64,`);
+
+// Record both built-in and descriptor opens, and every cp the mounted program starts.
+function auditImport(to) {
+  const events = [];
+  const exec = to.importExec.bind(to);
+  to.importExec = async request => {
+    const result = await exec(request);
+    events.push(...JSON.parse(result.stdout).events);
+    return result;
+  };
+  to.beforeRun = command => command.replace("def answer(**fields):", `events = []
+def audit(event, args):
+    if event == "open" and isinstance(args[0], str) and args[0].startswith(src + "/"):
+        events.append(["open", os.path.relpath(args[0], src)])
+    if event == "subprocess.Popen" and args[0] == "cp":
+        events.append(args[1])
+sys.addaudithook(audit)
+
+def answer(**fields):
+    fields["events"] = events`);
+  return events;
+}
+
+test("a dry page counts missing small files without opening them and gives the same page as a full read", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  mkdirSync(dest, { recursive: true });
+  put(src, "home/empty", "");
+  put(src, "home/program", "run");
+  chmodSync(join(src, "home/program"), 0o750);
+  put(src, "home/full", Buffer.alloc(smallLimit));
+  symlinkSync("program", join(src, "home/link"));
+  put(src, "home.sync.json", "{}");
+  const events = auditImport(to);
+  const audit = to.beforeRun;
+  to.beforeRun = command => audit(command).replace(/^SMALL_FILE = .+$/m, "SMALL_FILE = -1");
+  const reference = await send({ dry: true });
+  assert.equal(reference.status, 200, reference.text);
+  assert.deepEqual(events.splice(0), ["home/empty", "home/full", "home/program", "home.sync.json"].map(path => ["open", path]));
+  to.beforeRun = audit;
+  const page = await send({ dry: true });
+  assert.equal(page.status, 200, page.text);
+  assert.deepEqual(events, [["open", "home.sync.json"]]);
+  const { not_read, ...rest } = page.body;
+  assert.equal(not_read, 3);
+  assert.deepEqual(rest, reference.body);
+});
+
+test("a dry page sums not_read across parts and resumes the count on the next page", async t => {
+  const { src, dest, put, send, reserve, to, request } = await splitAgent(t);
+  await reserve();
+  put(dest, "home/same", "same");
+  put(src, "home/same", "same");
+  for (const path of ["home/a", "workspace/a", "workspace/b", "workspace/c"]) put(src, path, path);
+  to.beforeRun = expireAt("c");
+  const first = await send({ ...request, dry: true });
+  assert.equal(first.body.next, "workspace/b", first.text);
+  assert.deepEqual(first.body.sources[0].parts.map(p => [p.part, p.not_read]), [["home", 1], ["workspace", 2]]);
+  assert.equal(first.body.not_read, 3);
+  const last = await send({ ...request, dry: true, cursor: first.body.next });
+  assert.equal(last.body.done, true, last.text);
+  assert.equal(last.body.sources[0].parts[0].not_read, 1);
+  assert.equal(first.body.not_read + last.body.not_read, 4);
+  to.beforeRun = undefined;
+  for (const dry of [false, true]) {
+    const page = await send({ ...request, dry });
+    assert.equal(page.body.written, dry ? 0 : 4, page.text);
+    assert.ok(!("not_read" in page.body));
+    for (const part of page.body.sources.flatMap(source => source.parts)) assert.ok(!("not_read" in part));
+  }
+});
+
+test("a dry page refuses a broken sync record even with no destination", async t => {
+  const { src, put, send } = await folders(t);
+  put(src, "home.sync.json", "{");
+  const page = await send({ dry: true });
+  assert.deepEqual(page.body.refused, { count: 1, paths: ['"home.sync.json"'] }, page.text);
+  assert.ok(!("not_read" in page.body));
+});
+
+test("a dry page detects one changed byte despite matching size and time", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  for (const root of [src, dest]) {
+    put(root, "home/file", root === src ? "abc" : "abd");
+    utimesSync(join(root, "home/file"), 100000, 100000);
+  }
+  const page = await send({ dry: true });
+  assert.deepEqual(page.body.different, ['"home/file"'], page.text);
+  assert.deepEqual(page.body.refused.paths, ['"home/file"']);
+  assert.equal(to.requests.length, 2);
+  assert.ok(!("not_read" in page.body));
+});
+
+test("a move copies small files and links without cp and preserves contents, modes and times", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "home/empty", "");
+  put(src, "home/run me", "program");
+  chmodSync(join(src, "home/run me"), 0o751);
+  put(src, "home/full", randomBytes(smallLimit));
+  for (const name of ["empty", "run me", "full"]) utimesSync(join(src, "home", name), 100000, 100000);
+  symlinkSync("run me", join(src, "home/link"));
+  symlinkSync("missing", join(src, "home/dangling"));
+  const events = auditImport(to);
+  const page = await send({});
+  assert.equal(page.body.written, 5, page.text);
+  assert.ok(page.body.same);
+  for (const name of readdirSync(join(src, "home"))) {
+    const from = join(src, "home", name), to = join(dest, "home", name);
+    const a = lstatSync(from, { bigint: true }), b = lstatSync(to, { bigint: true });
+    assert.equal(b.mode, a.mode);
+    assert.equal(b.mtimeNs, a.mtimeNs);
+    if (a.isSymbolicLink()) assert.equal(readlinkSync(to), readlinkSync(from));
+    else assert.deepEqual(readFileSync(to), readFileSync(from));
+  }
+  assert.deepEqual(events.filter(([op]) => op === "cp"), []);
+});
+
+test("a move uses cp above the small file limit and a dry page reads the file", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "home/large", randomBytes(smallLimit + 1));
+  const events = auditImport(to);
+  const dry = await send({ dry: true });
+  assert.equal(dry.status, 200, dry.text);
+  assert.ok(!("not_read" in dry.body));
+  assert.deepEqual(events.splice(0), [["open", "home/large"]]);
+  const page = await send({});
+  assert.equal(page.body.written, 1, page.text);
+  const copies = events.filter(([op]) => op === "cp");
+  assert.equal(copies.length, 1);
+  assert.deepEqual(copies[0].slice(0, -1), ["cp", "-a", "--no-preserve=ownership,mode,xattr", "--", join(src, "home/large")]);
+  assert.deepEqual(readFileSync(join(dest, "home/large")), readFileSync(join(src, "home/large")));
+});
+
+test("a dry page and a writing page refuse a non-UTF-8 name", async t => {
+  const { src, put, send } = await folders(t);
+  put(src, "home/ok", "ok");
+  writeFileSync(Buffer.concat([Buffer.from(join(src, "home/bad-")), Buffer.of(255)]), "bad");
+  for (const dry of [true, false]) {
+    const page = await send({ dry });
+    assert.equal(page.body.refused.count, 1, page.text);
+    assert.match(page.body.refused.paths[0], /home\/bad-/);
+    assert.equal(page.body.written, dry ? 0 : 1);
+  }
+});
+
+test("a move refuses a small source changed after planning and leaves no staged copy", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "home/file", "one");
+  mkdirSync(dest, { recursive: true });
+  const exec = to.importExec.bind(to);
+  to.importExec = request => {
+    if (to.requests.length === 1) put(src, "home/file", "two");
+    return exec(request);
+  };
+  const page = await send({});
+  assert.deepEqual(page.body.refused.paths, ['"home/file"'], page.text);
+  assert.equal(page.body.written, 0);
+  assert.deepEqual(readdirSync(join(dest, "home")), []);
+});
+
+test("a page alarm during a small copy leaves the old file until the next page", async t => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "home/file", "original");
+  assert.equal((await send({})).body.written, 1);
+  put(src, "home/file", randomBytes(smallLimit));
+  to.beforeRun = command => command.replace("import base64,", `import shutil, signal
+def interrupted(source, target, *a, **kw):
+    target.write(source.read(1024))
+    target.flush()
+    assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
+    signal.raise_signal(signal.SIGALRM)
+shutil.copyfileobj = interrupted
+import base64,`);
+  const cut = await send({});
+  assert.equal(cut.body.next, "home", cut.text);
+  assert.equal(cut.body.written, 0);
+  assert.deepEqual(readdirSync(join(dest, "home")), ["file"]);
+  assert.equal(readFileSync(join(dest, "home/file"), "utf8"), "original");
+  to.beforeRun = undefined;
+  const last = await send({ cursor: cut.body.next });
+  assert.equal(last.body.done, true, last.text);
+  assert.equal(last.body.written, 1);
+  assert.deepEqual(readFileSync(join(dest, "home/file")), readFileSync(join(src, "home/file")));
+});
+
+test("a move refuses an occupied staging name and keeps its contents", async t => {
+  const { src, dest, put, send, reserve, to, store } = await folders(t);
+  await reserve();
+  put(src, "home/file", "new");
+  mkdirSync(join(dest, "home"), { recursive: true });
+  const exec = to.importExec.bind(to);
+  let name;
+  to.importExec = async request => {
+    if (to.requests.length === 1) {
+      const [row] = await store.settings.all({ prefix: "archil.import-move." });
+      name = row.value.pending["home/file"][2];
+      put(dest, "home/" + name, "existing");
+    }
+    return exec(request);
+  };
+  const page = await send({});
+  assert.equal(page.body.written, 0, page.text);
+  assert.deepEqual(page.body.refused.paths, ['"home/file"']);
+  assert.deepEqual(readdirSync(join(dest, "home")), [name]);
+  assert.equal(readFileSync(join(dest, "home", name), "utf8"), "existing");
+});
 
 test("a writing page copies 500 long names with their contents and modes", async t => {
   const { src, dest, put, send, reserve, to } = await folders(t);
@@ -3648,6 +3924,7 @@ test("a first file too slow for planning is refused on a dry page too", async t 
   await reserve();
   mkdirSync(dest, { recursive: true });
   put(src, "home/slow", "abc");
+  truncateSync(join(src, "home/slow"), smallLimit + 1);
   to.beforeRun = command => command.replace("import base64,", `import os, signal
 open_file = os.open
 def slow(path, *a, **kw):
