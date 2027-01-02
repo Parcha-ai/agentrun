@@ -9,7 +9,7 @@ import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { after } from "node:test";
-import { ephemeralLow } from "../../serve/test/fixtures/ports.mjs";
+import { ephemeralLow, freePort } from "../../serve/test/fixtures/ports.mjs";
 import { startBrowserEgress } from "../dist/browser-egress.js";
 import { configOf } from "../dist/listed-browser/config.js";
 import { RELAY_HEADER, RELAY_PATH, startDevToolsRelay } from "../dist/listed-browser/devtools-relay.js";
@@ -228,13 +228,6 @@ function chrome(setting = "FAKE_CHROME_LIST_PROBES=1") {
 	chmodSync(program, 0o755);
 	return program;
 }
-const freePort = () =>
-	new Promise((done) => {
-		const server = createServer().listen(0, LOOPBACK, () => {
-			const { port } = server.address();
-			server.close(() => done(port));
-		});
-	});
 const place = async (given = {}) => ({ dir: join(scratch, `b${++made}`), chrome: chrome(), relay: { host: LOOPBACK, port: 0 }, devtoolsPort: await freePort(), ...given });
 /** The processes whose arguments name `dir`, as [pid, what /proc says of its arguments and environment]. */
 const processesIn = (dir) =>
