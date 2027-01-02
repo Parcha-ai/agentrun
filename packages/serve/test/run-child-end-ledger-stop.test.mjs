@@ -7,12 +7,21 @@
 // reached the run's loop. No key, no network.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { mock, test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { until } from "./runner-support.mjs";
-import { agent, serve, whenFree, withEnv } from "./support.mjs";
+import { queued, storeOn } from "./store-helpers.mjs";
+import { agent, scratch, serve, whenFree, withEnv } from "./support.mjs";
 
-const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+const { runnerLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+const { endLedgerWaits } = await import("../dist/runner/run-child-host.js");
+
+const { HOLD_ENV } = await import("./fixtures/faux-mcp.mjs");
+
+/** The paid call's 0.05 USD, counted once: by its ledger's open hold, its settle not written. */
+const COUNTED_AT_HOLD = { run: 0.05, usd: 0.05, ledger: { settled: 0, open: [50_000] } };
 
 const FAUX_MCP = new URL("./fixtures/faux-mcp.mjs", import.meta.url).pathname;
 const TOKEN = `not-a-secret-${"end-ledger-stop-0001"}`;
@@ -226,4 +235,179 @@ test("a wall clock stepped back during a run's end hands its commit no second ma
   assert.ok(bounds.length >= 2, `the end's wait and its commit's were each cut: ${JSON.stringify(bounds)}\n${lines.slice(-20).join("\n")}`);
   assert.equal(bounds[0], MARGIN_MS, `the end's own wait had the margin: ${JSON.stringify(bounds)}`);
   assert.ok(bounds[1] < MARGIN_MS / 2, `the end's commit had only what the end's wait left of the margin, the step added nothing: ${JSON.stringify(bounds)}`);
+});
+
+/** The runner's cleanup bound in the rows of a close below: with FLUSH_MS, how far past the close's start its releaseBy is. */
+const CLEANUP_MS = 10_000;
+/** What of that is left, at most, once the rows below have moved the runner's monotonic clock on: far under the margin. */
+const LEFT_MS = 4_321;
+
+const boundsOf = (lines) => lines.filter((line) => line.includes("event=runner_ledger_unflushed")).map((line) => Number(/bound_ms=(\d+)/.exec(line)?.[1]));
+
+/** A paid call's run over a ledger whose settle write is held until `open()` (`written` once the store has answered it).
+ *  With `closing`, the model's next request is never answered; a person's stop then reaches the run only after its
+ *  runner's close has begun, with the runner's monotonic clock moved on to LEFT_MS before the close's releaseBy. */
+async function paidRunOverHeldLedger(t, { closing, marginMs }) {
+  const hold = closing ? join(await scratch(t), "held") : undefined;
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ...(hold ? { [HOLD_ENV]: hold } : {}) });
+  const lines = [];
+  let open, landed;
+  const opened = new Promise((resolve) => (open = resolve));
+  const written = new Promise((resolve) => (landed = resolve));
+  t.after(() => open());
+  const watchRunnerStore = (store) => {
+    const settings = store.settings;
+    const replaceIf = settings.replaceIf.bind(settings);
+    settings.replaceIf = async (key, stored, row, ...rest) => {
+      if (!(key.startsWith(runnerLedgerKey("")) && row?.settled > 0)) return replaceIf(key, stored, row, ...rest);
+      await opened;
+      try {
+        return await replaceIf(key, stored, row, ...rest);
+      } finally {
+        landed();
+      }
+    };
+  };
+  let server, closed;
+  const watchRunnerLoop = (loop) => {
+    const stop = loop.stop.bind(loop);
+    const close = loop.closing?.bind(loop);
+    let begun;
+    const closeBegun = new Promise((resolve) => (begun = resolve));
+    loop.closing = (...args) => {
+      begun();
+      return close?.(...args);
+    };
+    loop.stop = async (reason, ...rest) => {
+      if (reason?.kind !== "command" || !closing) return stop(reason, ...rest);
+      closed = server.closeRunner();
+      await closeBegun;
+      const real = performance.now.bind(performance);
+      mock.method(performance, "now", () => real() + CLEANUP_MS + marginMs - LEFT_MS);
+      return stop(reason, ...rest);
+    };
+  };
+  t.after(() => mock.restoreAll());
+  server = await serve(t, { faux: FAUX_MCP, accounts: true, openSetup: true, childRuns: { log: (line) => void lines.push(line) }, runnerTiming: { releaseMarginMs: marginMs, cleanupMs: CLEANUP_MS }, watchRunnerStore, watchRunnerLoop });
+  const { api } = server;
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  assert.equal((await api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "bearer", token: TOKEN }, prices: { paid: 0.05 } })).status, 200);
+  assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" } })).status, 200);
+  const made = await whenFree(() => api("POST", "/agents", agent("payer-late", { tools: ["mcp:fake/paid"] })));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const started = await whenFree(() => api("POST", "/agents/payer-late/runs", { input: { content: 'Call mcp__fake__paid with {"query":"ada"}' }, max_cost_usd: 1 }));
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  if (closing) {
+    await until(() => existsSync(hold), "the model's held request", 60_000);
+    assert.equal((await api("POST", `/runs/${runId}/stop`)).status, 200);
+  }
+  const ended = await until(async () => {
+    const row = await server.store.runs.get(runId);
+    return row?.state !== "running" && row?.state !== "queued" && row;
+  }, "the run's end", 90_000);
+  /** What the run's cost is said and stored as, before and after the held write is let go. */
+  const costs = async () => {
+    const view = (await api("GET", `/runs/${runId}`)).body;
+    const ledger = await server.store.settings.get(runnerLedgerKey(runId));
+    return { run: (await server.store.runs.get(runId)).costUsd, usd: view.cost.usd, ledger: { settled: ledger.settled, open: Object.values(ledger.open).map((step) => step.usd) } };
+  };
+  const atEnd = await costs();
+  open();
+  await written;
+  const after = await costs();
+  await closed;
+  return { server, runId, ended, lines, atEnd, after };
+}
+
+// A run stopped while its runner closes ends inside the close: its waits for the ledger end at the close's releaseBy, as
+// the run's other last steps do, never a whole margin after it. What the write held past the cut cost is counted as it is
+// for a write that outlasts the whole margin outside a close: once, and the same.
+test("a person's stop that ends a run during its runner's close, over a ledger write that never answers, waits no later than the close's releaseBy and commits the stopped end", { timeout: 150_000 }, async (t) => {
+  const { server, runId, ended, lines, atEnd, after } = await paidRunOverHeldLedger(t, { closing: true, marginMs: FLUSH_MS });
+  const bounds = boundsOf(lines);
+  assert.ok(bounds.length >= 1 && bounds[0] <= LEFT_MS, `the end's wait ends at releaseBy, not at its margin: ${JSON.stringify(bounds)}\n${lines.slice(-20).join("\n")}`);
+  assert.equal(ended.state, "stopped", `${JSON.stringify(ended)}\n${lines.slice(-20).join("\n")}`);
+  const row = (await server.store.commands(runId, 0)).find((one) => one.kind === "stop");
+  assert.ok(row && row.takenAt !== null && row.refused === null, `the stop's row is taken by the end: ${JSON.stringify(row)}`);
+  assert.deepEqual({ atEnd, after }, { atEnd: COUNTED_AT_HOLD, after: COUNTED_AT_HOLD });
+});
+
+test("a ledger write that outlasts a run's whole margin and lands after its end is counted once", { timeout: 150_000 }, async (t) => {
+  const { ended, lines, atEnd, after } = await paidRunOverHeldLedger(t, { closing: false, marginMs: 2_345 });
+  assert.equal(ended.state, "ended", `${JSON.stringify(ended)}\n${lines.slice(-20).join("\n")}`);
+  assert.deepEqual({ atEnd, after }, { atEnd: COUNTED_AT_HOLD, after: COUNTED_AT_HOLD });
+});
+
+// The same bound as its two waits read it, on a clock and a releaseBy the test moves: what is left before the close's
+// releaseBy as each wait begins, or what is left of the margin, whichever is less, never below 0.
+test("in a close, neither of an end's two waits goes past releaseBy; a wait begun before the close keeps its margin", async () => {
+  let clock = 0;
+  let by; // the close's releaseBy on the clock, none outside a close
+  const bounds = [];
+  const takes = [];
+  let closesInside;
+  const waits = endLedgerWaits(5_000, async (boundMs) => {
+    bounds.push(boundMs);
+    if (closesInside !== undefined) by = clock + closesInside;
+    closesInside = undefined;
+    clock += takes.shift() ?? 0;
+    return true;
+  }, () => clock, () => (by === undefined ? undefined : by - clock));
+  // Outside a close: the one margin, shared.
+  takes.push(1_000);
+  await waits.settled();
+  await waits.forCommit();
+  // The close begins during the first wait: that wait keeps its margin, the commit's is cut at releaseBy.
+  takes.push(1_000);
+  closesInside = 1_500;
+  await waits.settled();
+  await waits.forCommit();
+  // In a close: releaseBy is nearer than the margin, then the margin's rest nearer than releaseBy.
+  by = clock + 3_000;
+  takes.push(2_000);
+  await waits.settled();
+  await waits.forCommit();
+  by = clock + 60_000;
+  takes.push(4_000);
+  await waits.settled();
+  await waits.forCommit();
+  // Past releaseBy: nothing.
+  by = clock - 1;
+  await waits.settled();
+  await waits.forCommit();
+  assert.deepEqual(bounds, [5_000, 4_000, 5_000, 500, 3_000, 1_000, 5_000, 1_000, 0, 0]);
+});
+
+// The end reads its cost after its first wait: a write that wait was cut on, landed since, is in that cost, at its figure
+// and no longer at its hold.
+test("a ledger write that settles between an end's first wait and the reading of its cost is part of that cost", { timeout: 60_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store, "run-1");
+  let open;
+  const opened = new Promise((resolve) => (open = resolve));
+  t.after(() => open());
+  const settings = store.settings;
+  const replaceIf = settings.replaceIf.bind(settings);
+  settings.replaceIf = async (key, stored, row, ...rest) => {
+    if (key === runnerLedgerKey("run-1") && row?.settled > 0) await opened;
+    return replaceIf(key, stored, row, ...rest);
+  };
+  const claim = await store.claim("run-1", "runner-1", { leaseMs: 60_000 });
+  const ledger = runnerLedger(store, claim, 40, () => {});
+  const paid = ledger.over(undefined);
+  await paid.admit({ id: "a", name: "paid", basis: "estimate", holdUsd: 2, chargedBy: "fake" });
+  await paid.settle("a", 0.5);
+  // What the row says the run's paid steps cost: the settled figure and the open holds, in micro-USD.
+  const counted = async () => {
+    const row = await store.settings.get(runnerLedgerKey("run-1"));
+    return row.settled + Object.values(row.open).reduce((sum, step) => sum + step.usd, 0);
+  };
+  const waits = endLedgerWaits(10, (boundMs) => ledger.flush(boundMs));
+  assert.equal(await waits.settled(), false, "the first wait is cut");
+  assert.equal(await counted(), 2_000_000, "the step still at its hold");
+  open();
+  assert.equal(await ledger.flush(30_000), true);
+  assert.equal(await counted(), 500_000, "read now, as the end reads it: the step's figure");
 });
