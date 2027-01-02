@@ -100,6 +100,62 @@ function liveText(redact: (text: string) => string, held: () => readonly string[
   return { more, rest: () => (over ? undefined : text) };
 }
 
+/** The least of 1 to `most` that `is` holds for, every greater one too, or 0 where it holds for none. Read from the small
+ *  end on, so a find near it costs little. */
+function least(most: number, is: (n: number) => boolean): number {
+  let low = 0;
+  let high = Math.min(MIN_SECRET, most);
+  while (!is(high)) {
+    if (high === most) return 0;
+    low = high;
+    high = Math.min(high * 2, most);
+  }
+  while (high - low > 1) {
+    const middle = (low + high) >> 1;
+    if (is(middle)) high = middle;
+    else low = middle;
+  }
+  return high;
+}
+
+const LETTER = /^[a-z0-9]$/;
+/** Where a value may have begun in `text` that the text stopped in, or -1: where its first MIN_SECRET characters stand, in
+ *  any form the matcher finds (beginsHeld). One written as it is that goes on in another letter than the value's is passed
+ *  over ("https://"): no form puts one letter for another. `alone`: the value as a set of its own. */
+function begunIn(text: string, alone: readonly [string]): number {
+  const [value] = alone;
+  for (let at = 0; at < text.length; at++) {
+    const rest = text.slice(at);
+    const to = least(rest.length, (n) => beginsHeld(rest.slice(0, n), alone, MIN_SECRET));
+    if (to === 0) return -1;
+    at += to - least(to, (n) => beginsHeld(rest.slice(to - n, to), alone, MIN_SECRET));
+    let same = 0;
+    while (same < value.length && text[at + same] === value[same]) same++;
+    const here = (text[at + same] ?? "").toLowerCase();
+    const its = (value[same] ?? "").toLowerCase();
+    if (same < MIN_SECRET || !LETTER.test(here) || !LETTER.test(its) || here === its) return at;
+  }
+  return -1;
+}
+
+/** The text of an answer that was stopped, `text` as the redactor left it (a private key block with no end is covered by
+ *  then), as a person's terminal is sent it: to its end, or, where a value of `held` had begun there, to the last blank
+ *  before that. Each is looked for in as many of the last characters as its widest spelling takes (tailStart), as what
+ *  began before them is over. Fewer than MIN_SECRET characters of a value are not known for one. */
+export function stoppedText(text: string, held: readonly string[]): string {
+  if (!beginsHeld(text, held, MIN_SECRET)) return text;
+  let end = text.length;
+  for (const value of held) {
+    if (value.length < MIN_SECRET) continue;
+    const alone = [value] as const;
+    const from = tailStart(text, widestForm(alone), foldsHeld(alone));
+    const at = begunIn(text.slice(from), alone);
+    if (at >= 0) end = Math.min(end, from + at);
+  }
+  if (end < text.length) while (end > 0 && !/\s/.test(text[end - 1]!)) end--;
+  return text.slice(0, end);
+}
+
 /** Reads an answer's text over its blocks for a value of `values`, as written, that runs over an edge between two:
  *  `edge` says a block ends here, `reads` takes the text that follows, up to where none can any more. Each answers whether
  *  one still may: a value's beginning before the last edge, or before the end of one that runs over it, goes on. */

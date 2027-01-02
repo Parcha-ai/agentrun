@@ -105,19 +105,23 @@ export function gemini(res, body, text, usage, stream) {
   sse(res, [answer]);
 }
 
+let answers = 0;
+
 /** A streamed answer that began and never ends: its first words, on a connection the test or the client closes. */
 export function begun(res, body, text, route) {
+  // An id of its own, as each message of a real API has: a client tells one answer's pieces from the next's by it.
+  const id = `msg_faux_begun_${(answers += 1)}`;
   res.writeHead(200, { "content-type": "text/event-stream" });
   const events = route === "messages"
     ? [
-        { type: "message_start", message: { id: "msg_faux_1", type: "message", role: "assistant", model: body?.model, content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } },
+        { type: "message_start", message: { id: id, type: "message", role: "assistant", model: body?.model, content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } },
         { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
         { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
       ]
     : [
         { type: "response.created", response: { id: "resp_faux_1", object: "response", status: "in_progress", model: body?.model, output: [], usage: null } },
-        { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_faux_1", role: "assistant", status: "in_progress", content: [] } },
-        { type: "response.output_text.delta", item_id: "msg_faux_1", output_index: 0, content_index: 0, delta: text },
+        { type: "response.output_item.added", output_index: 0, item: { type: "message", id: id, role: "assistant", status: "in_progress", content: [] } },
+        { type: "response.output_text.delta", item_id: id, output_index: 0, content_index: 0, delta: text },
       ];
   for (const event of events) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 }

@@ -15,7 +15,7 @@
 // by this one code, so pi's terminal UI on a pi run (the same envelope, pi's shapes inside) is screened as Claude's is.
 import { claudeCapWords } from "./cap-terminal.js";
 import type { AttachableSession, AttachDoor } from "./codex-run-front.js";
-import { liveBlocks } from "./live-answer.js";
+import { LIVE_HELD_MAX, liveBlocks, stoppedText } from "./live-answer.js";
 import { coveredAcross, messageRecords } from "./redact.js";
 import { type CutAhead, frameQueue } from "./run-front-queue.js";
 
@@ -67,6 +67,8 @@ export interface ScreenRules {
   /** Its hub tells a question the session is held on (`question`, and `questions` on a history), and a client's turn
    *  names the one it answers (`question_asked_at`): Claude's. */
   readonly question?: true;
+  /** A history names the answers a person stopped (`stopped`): Claude's. */
+  readonly stopped?: true;
   /** A history says its conversation's model (pi's terminal UI shows it). */
   readonly model?: true;
   /** A message that holds a file's lines, each a string of its own, without them where the redactor would cut something
@@ -116,6 +118,7 @@ export const CLAUDE_SCREEN: ScreenRules = {
   frameMax: CLAUDE_FRAME_MAX,
   answer: "control_response",
   question: true,
+  stopped: true,
   take: (event, ack) => {
     if (event.type !== "user" && event.type !== "control_request") return typeof ack === "string" ? { refused: ack } : undefined;
     if (event.type === "user" && ack === undefined) return undefined;
@@ -168,6 +171,46 @@ const shown = (message: Frame, redact: (text: string) => string, kept: ReadonlyS
   return text !== undefined ? (JSON.parse(text) as Frame) : withheldMessage(message, redact, "[redacted]", kept);
 };
 
+/** `frame`, a history, with its messages and the answers a person stopped, each of these in its place among them, read as
+ *  one by `records` (redact.ts messageRecords): a value that goes on from one of them into the next is covered in both, and
+ *  so is one an answer was stopped in. An answer that names no place among them is left out. */
+function historyRead(frame: Frame, history: readonly unknown[], records: ReturnType<typeof messageRecords>): Frame {
+  const stopped = (Array.isArray(frame.stopped) ? frame.stopped : []).filter((one): one is Frame & { text: string } => isObject(one) && typeof one.text === "string");
+  const list: unknown[] = [];
+  const answers = new Map<number, Frame>();
+  // Read as said by whoever said the message above it, or the first one below where none is (redact.ts speakerOf).
+  const saidBy = (one: unknown): Frame | undefined => (isObject(one) && isObject(one.message) && one.message.role === "assistant" ? one.message : undefined);
+  let id = saidBy(history.find(saidBy))?.id;
+  for (let n = 0; n <= history.length; n += 1) {
+    for (const one of stopped) if (one.place === n) answers.set(list.push({ message: { id, role: "assistant", content: [{ type: "text", text: one.text }] } }) - 1, one);
+    if (n === history.length) break;
+    const message = saidBy(history[n]);
+    if (message) id = message.id;
+    list.push(history[n]);
+  }
+  const read = records(list, new Set(answers.keys()));
+  const textAt = (at: number) => (read[at] as { message: { content: [{ text: string }] } }).message.content[0].text;
+  return { ...frame, history: read.filter((_, at) => !answers.has(at)), stopped: [...answers].map(([at, one]) => ({ ...one, text: textAt(at) })) };
+}
+
+/** A history's stopped answers, each rebuilt from its fields and redacted whole, without the end a value of `held` had
+ *  begun in (live-answer.ts stoppedText). One nothing is left of is dropped, and all are where `held` is not
+ *  there to tell. One the redactor leaves no longer JSON has its text withheld, or is dropped where its ids would carry a
+ *  held value. */
+function stoppedShown(stopped: unknown, redact: (text: string) => string, held?: () => readonly string[]): Frame[] {
+  if (!held) return [];
+  return (Array.isArray(stopped) ? stopped : []).filter(isObject).flatMap(({ id, text: said, steered }) => {
+    if (typeof id !== "string" || typeof said !== "string") return [];
+    const taken = Array.isArray(steered) ? { steered: steered.filter((one): one is string => typeof one === "string") } : {};
+    const text = stoppedText(redact(said), held());
+    if (!text.trim()) return [];
+    const whole = redactedWhole({ id, text, ...taken }, redact);
+    if (whole !== undefined) return [JSON.parse(whole) as Frame];
+    const bare = redactedWhole({ id, text: "[redacted]", ...taken }, redact);
+    return bare !== undefined ? [JSON.parse(bare) as Frame] : [];
+  });
+}
+
 /** A frame of the hub's as a client is sent it (its text), or undefined (dropped): a history, a message, or an ack,
  *  each rebuilt from its own fields and redacted (above), by `rules`. `withheld`: an answer's words in place of ones the
  *  redactor left no longer JSON. `held`: the values `redact` cuts, each covered also where a message says it over several
@@ -181,7 +224,8 @@ export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string
     const history = frame.history.flatMap((one) => (isObject(one) && rules.past(one) ? [shown(lined(rules.words?.(one) ?? one), redact, rules.kept)].filter((kept): kept is Frame => kept !== undefined) : []));
     const model = rules.model && typeof frame.model === "string" ? redactedWhole(frame.model, redact) : undefined;
     const error = typeof frame.error === "string" ? redactedWhole(frame.error, redact) : undefined;
-    const out = JSON.stringify({ history, open: frame.open, ...(model !== undefined ? { model: JSON.parse(model) as string } : {}), ...(frame.again === true ? { again: true } : {}), ...(frame.truncated === true ? { truncated: true } : {}), ...(rules.question && frame.questions === true ? { questions: true } : {}), ...(typeof frame.error === "string" ? { error: error === undefined ? HISTORY_WITHHELD : (JSON.parse(error) as string) } : {}) });
+    const stopped = rules.stopped ? stoppedShown(frame.stopped, redact, held) : [];
+    const out = JSON.stringify({ history, ...(stopped.length > 0 ? { stopped } : {}), open: frame.open, ...(model !== undefined ? { model: JSON.parse(model) as string } : {}), ...(frame.again === true ? { again: true } : {}), ...(frame.truncated === true ? { truncated: true } : {}), ...(rules.question && frame.questions === true ? { questions: true } : {}), ...(typeof frame.error === "string" ? { error: error === undefined ? HISTORY_WITHHELD : (JSON.parse(error) as string) } : {}) });
     // Each message was redacted alone: the history whole is checked once more, and withheld whole when its redaction
     // would change it (a held value across two messages), never sent with one made by putting them side by side.
     try {
@@ -315,9 +359,25 @@ export function screenClient(opts: ClaudeClientOptions & { readonly rules: Scree
   // A message in several records (Claude Code's) is read as one, in the order the hub sends them: in the history all of
   // it, then from what went before.
   const records = opts.held ? messageRecords(opts.held, ["text", "thinking"]) : undefined;
+  /** The answer being written, and the end of what it said since a message of it came whole. */
+  let writing = { id: undefined as unknown, text: "" };
+  /** Notes what `frame` says of an answer, as it comes. One that is stopped or refused never comes whole, but was said: once
+   *  another begins it is read before that, so a value it was stopped in is covered where the next goes on with it. */
+  const noted = (frame: Frame): void => {
+    const live = isObject(frame.live) && typeof frame.live.text === "string" ? frame.live : undefined;
+    const whole = isObject(frame.message) && isObject(frame.message.message) && frame.message.message.role === "assistant" ? frame.message.message : undefined;
+    if (!live && !whole) return;
+    const id = (live ?? whole)!.id;
+    if (id !== writing.id) {
+      if (writing.text) records!([{ message: { id: writing.id, role: "assistant", content: [{ type: "text", text: writing.text }] } }]);
+      writing = { id, text: "" };
+    }
+    writing.text = live ? (writing.text + (live.text as string)).slice(-LIVE_HELD_MAX) : "";
+  };
   const joined = (frame: Frame): Frame => {
     if (!records) return frame;
-    if (Array.isArray(frame.history)) return { ...frame, history: records(frame.history) };
+    noted(frame);
+    if (Array.isArray(frame.history)) return rules.stopped ? historyRead(frame, frame.history, records) : { ...frame, history: records(frame.history) };
     return isObject(frame.message) ? { ...frame, message: records([frame.message])[0] } : frame;
   };
   const attached = opts.session.attach({

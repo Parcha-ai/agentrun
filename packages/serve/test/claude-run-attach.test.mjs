@@ -26,16 +26,17 @@ import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, RUN_OVER, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { ATTACH_ASKED_MAX, attachCheck, attachMessage, attachStopped, CHECK_FAILED, DOOR_FAILED, heldDoor, RUN_OVER, startRunFront, STOP_FAILED, STOPPED_READ_ENTRIES, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { RUN_ENDED } from "../dist/runner/codex-front.js";
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeClient, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
+import { cliStoppedTurns, openedBy } from "../dist/runner/loop/computer-notes.js";
 import { journalEntries, journalRecords } from "../dist/runner/journal-reader.js";
 import { LEARNING_JUDGE_KEY } from "../dist/learning-judge.js";
 import { heldRedactor, runProcessRedactor, secretRedactor } from "../dist/runner/redact.js";
 import { cutAhead, runCuts } from "../dist/runner/run-cut-pool.js";
-import { redactSecrets } from "../dist/redact/secrets.js";
+import { MIN_SECRET, redactSecrets } from "../dist/redact/secrets.js";
 import { runFolder } from "../dist/workspace/index.js";
 
 const until = async (check, what, ms = 30_000) => {
@@ -1082,6 +1083,267 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
   });
 }
 
+test("out: a history's stopped answers are built again from their fields and each redacted whole; none go with a history withheld", () => {
+  const of = (frame, cut = redact) => JSON.parse(claudeFrameOut({ history: [], open: false, ...frame }, cut, WITHHELD_ANSWER, () => []));
+  assert.deepEqual(of({ stopped: [{ id: "u-1", text: "the key is hold-me", steered: ["u-2", 3], cwd: "/data" }, { id: "u-3", text: 5 }, "words"] }).stopped, [{ id: "u-1", text: "the key is [redacted]", steered: ["u-2"] }]);
+  assert.equal(Object.hasOwn(of({ stopped: [] }), "stopped"), false);
+  // One the redactor leaves no longer JSON has its words withheld.
+  assert.deepEqual(of({ stopped: [{ id: "u-1", text: "a hold-me b" }] }, (text) => (text.startsWith("{") ? text.replaceAll("hold-me", '"') : text)).stopped, [{ id: "u-1", text: "[redacted]" }]);
+  // With no word of the held values nothing can tell where one had begun: none is sent.
+  assert.equal(JSON.parse(claudeFrameOut({ history: [], open: false, stopped: [{ id: "u-1", text: "the key" }] }, redact, WITHHELD_ANSWER)).stopped, undefined);
+  // A value found only once two are side by side: the frame goes with no conversation at all.
+  const across = (text) => (text.includes("left-half") && text.includes("right-half") ? text.replace(/left-half[\s\S]*right-half/, "[redacted]") : text);
+  assert.deepEqual(of({ stopped: [{ id: "u-1", text: "left-half" }, { id: "u-2", text: "right-half" }] }, across), { history: [], open: false, error: HISTORY_WITHHELD });
+});
+
+/** What a client is sent of the history `frame`, by a redactor that holds `values`. */
+const historySent = (frame, ...values) => {
+  const { sent, hub } = screened(secretRedactor(values), undefined, values);
+  hub.send({ history: [], open: false, ...frame });
+  return JSON.parse(sent[0]);
+};
+const asks = (uuid, text) => ({ type: "user", uuid, message: { role: "user", content: text } });
+const textsOf = (history) => history.filter((one) => one.type === "assistant").map((one) => one.message.content[0].text);
+
+test("out: a value that goes on from a message into the stopped answer under it is covered in both, and so is one that goes on from a stopped answer into the next message", () => {
+  const value = secret();
+  const [head, tail] = [value.slice(0, 9), value.slice(9)];
+  const history = [asks("u-1", "one"), line(`It is ${head}`), asks("u-2", "two"), line("Done.")];
+  const into = historySent({ history, stopped: [{ id: "u-1", text: `${tail} and then some`, place: 2 }] }, value);
+  assert.deepEqual([textsOf(into.history), into.stopped], [["It is [redacted]", "Done."], [{ id: "u-1", text: "[redacted] and then some" }]]);
+  const outOf = historySent({ history: [asks("u-1", "one"), asks("u-2", "go on"), line(`${tail} it is.`)], stopped: [{ id: "u-1", text: `It is ${head}`, place: 1 }] }, value);
+  assert.deepEqual([textsOf(outOf.history), outOf.stopped], [["[redacted] it is."], [{ id: "u-1", text: "It is [redacted]" }]]);
+  // With no message above it, it is read as said by whoever said the one below.
+  const said = (text) => { const one = line(text); return { ...one, message: { ...one.message, id: "said:m-1" } }; };
+  const first = historySent({ history: [asks("u-1", "one"), asks("u-2", "go on"), said(`${tail} it is.`)], stopped: [{ id: "u-1", text: `It is ${head}`, place: 1 }] }, value);
+  assert.deepEqual([textsOf(first.history), first.stopped], [["[redacted] it is."], [{ id: "u-1", text: "It is [redacted]" }]]);
+  // Its place alone decides what it is read with.
+  const apart = historySent({ history, stopped: [{ id: "u-2", text: "nothing of it", place: 4 }] }, value);
+  assert.deepEqual([textsOf(apart.history), apart.stopped], [textsOf(history), [{ id: "u-2", text: "nothing of it" }]]);
+});
+
+test("out: a value begun above a stopped answer and cut in it by the stop is covered in every part, whatever was said after it", () => {
+  const value = secret();
+  const [first, second, third] = [value.slice(0, 5), value.slice(5, 9), value.slice(9, 20)];
+  const shown = (history, stopped) => { const got = historySent({ history, stopped }, value, `https://hooks.example/${secret()}`); return [textsOf(got.history), (got.stopped ?? []).map((one) => one.text)]; };
+  const after = [asks("u-2", "two"), line("Done.")];
+  assert.deepEqual(shown([asks("u-1", "one"), line(`It is ${first}${second}`), ...after], [{ id: "u-1", text: third, place: 2 }]), [["It is [redacted]", "Done."], ["[redacted]"]]);
+  assert.deepEqual(shown([asks("u-1", "one"), line(`It is ${first}`), line(second), ...after], [{ id: "u-1", text: third, place: 3 }]), [["It is [redacted]", "[redacted]", "Done."], ["[redacted]"]], "over two messages above");
+  assert.deepEqual(shown([asks("u-1", "one"), ...after], [{ id: "u-1", text: `It is ${first}`, place: 1 }, { id: "u-1", text: `${second}${third}`, place: 1 }]), [["Done."], ["It is [redacted]", "[redacted]"]], "two at one place");
+  // One the message after it does go on with is covered there too, however little of it was above.
+  assert.deepEqual(shown([asks("u-1", "one"), line(`It is ${first}`), asks("u-2", "go on"), line(`${third}${value.slice(20)} it is.`)], [{ id: "u-1", text: second, place: 2 }]), [["It is [redacted]", "[redacted] it is."], ["[redacted]"]]);
+  // A held address begins as any other does.
+  assert.deepEqual(shown([asks("u-1", "one"), line("See https://"), ...after], [{ id: "u-1", text: "example.com/a-pa", place: 2 }]), [["See https://", "Done."], ["example.com/a-pa"]]);
+});
+
+test("out: a value the next answer goes on with after a stop is covered there too, in its pieces and whole; an answer that says it anew is shown", () => {
+  const words = "some words of an answer ".repeat(20);
+  for (const cut of [3, 9, 20]) {
+    const value = secret();
+    const { sent, hub } = screened(secretRedactor([value]), undefined, [value]);
+    const live = (id, text) => { for (let at = 0; at < text.length; at += 9) hub.send({ live: { id, at: 0, text: text.slice(at, at + 9) } }); };
+    const whole = (id, text) => hub.send({ message: { type: "assistant", uuid: `a-${id}`, message: { id, role: "assistant", content: [{ type: "text", text }] } } });
+    hub.send({ history: [], open: true });
+    live("m-1", `${words}The key is ${value.slice(0, cut)}`);
+    hub.send({ message: { type: "result", subtype: "error_during_execution", uuid: "r-1" } });
+    live("m-2", `${value.slice(cut)} is the rest. ${words}`);
+    whole("m-2", `${value.slice(cut)} is the rest. ${words}`);
+    assert.ok(!sent.join().includes(value.slice(cut, cut + 12)), `stopped after ${cut}`);
+    assert.equal(JSON.parse(sent.at(-1)).message.message.content[0].text, `[redacted] is the rest. ${words}`);
+    // Stopped again, before anything of a value; the next one is as it is.
+    live("m-3", `${words}Now`);
+    whole("m-4", "Now to the other part.");
+    assert.equal(JSON.parse(sent.at(-1)).message.message.content[0].text, "Now to the other part.");
+  }
+});
+
+test("out: a stopped answer's end is left out from where a value had begun in it, in any spelling; a key block with no end is covered", () => {
+  const value = secret();
+  const words = "some words of an answer ".repeat(20);
+  // Followed by a message, so that its end is not the history's.
+  const of = (text) => historySent({ history: [asks("u-1", "one"), asks("u-2", "two"), line("Done.")], stopped: [{ id: "u-1", text, place: 1 }] }, value).stopped;
+  const spelled = { "as it is": (text) => text, percent: (text) => [...text].map((one) => `%${one.charCodeAt(0).toString(16)}`).join(""), base64: (text) => Buffer.from(text).toString("base64").replace(/=+$/, ""), hex: (text) => Buffer.from(text).toString("hex"), "a letter to a line": (text) => [...text].join("\n"), "broken in two": (text) => `${text.slice(0, 9)}\n${text.slice(9)}` };
+  for (const [name, spell] of Object.entries(spelled)) for (const most of [MIN_SECRET + 1, 12, value.length - 1]) {
+    assert.deepEqual(of(`${words}The key is ${spell(value.slice(0, most))}`), [{ id: "u-1", text: `${words}The key is ` }], `${name}, ${most} letters`);
+  }
+  // Said whole before, then begun again; and begun twice, the first one no longer than the second.
+  assert.deepEqual(of(`${words}It is ${value}, so ${value.slice(0, 15)}`), [{ id: "u-1", text: `${words}It is [redacted], so ` }]);
+  assert.equal(of(`${words}It is ${value.slice(0, 15)} no, ${value.slice(0, 11)}`)[0].text, `${words}It is `);
+  const block = `${"-".repeat(5)}BEGIN ${"PRIVATE"} KEY${"-".repeat(5)}\n${randomBytes(48).toString("base64")}`;
+  assert.equal(of(`${words}\n${block}`)[0].text, `${words}\n[redacted]`, "a key block with no end");
+  assert.equal(of(`${words}KEY=${value.slice(0, 12)}`)[0].text, words, "with the word it stands in");
+  // Nothing left of it: it isn't named at all.
+  assert.equal(of(value.slice(0, 20)), undefined);
+});
+
+test("out: a stopped answer in which nothing had begun at its end is sent to its last letter, one that holds a whole value too", () => {
+  const value = secret();
+  const words = "some words of an answer ".repeat(20);
+  // A held address begins as any other does.
+  const of = (text) => historySent({ history: [asks("u-1", "one"), asks("u-2", "two"), line("Done.")], stopped: [{ id: "u-1", text, place: 1 }] }, value, `https://hooks.example/${secret()}`).stopped;
+  for (const text of ["The kee", "It ends in a link: https://example.com/a-pa", `${words}See https://example.com/one and https://example.com/two, then the re`, `${words}and the last wor`]) assert.deepEqual(of(text), [{ id: "u-1", text }]);
+  assert.deepEqual(of(`${words}The key is ${value}. That is all I c`), [{ id: "u-1", text: `${words}The key is [redacted]. That is all I c` }]);
+  assert.deepEqual(of(`${words}Post it to https://hooks.exam`), [{ id: "u-1", text: `${words}Post it to ` }], "the held one");
+});
+
+test("the run's record: a person's stop alone leaves a stopped answer, under the first message its turn placed or carried again", () => {
+  const rows = (...all) => all.map(([kind, data], at) => ({ id: at * 10 + 10, kind, data }));
+  const turn = (words, end) => [[KINDS.message, { role: "person", text: "go" }], [KINDS.turnStart, {}], ...(words === undefined ? [] : [[KINDS.message, { role: "model", text: words }]]), [KINDS.turnEnd, end]];
+  const byPerson = { status: "interrupted", byPerson: true };
+  // Its cap (a stop no person made), an error, an answer that ended whole, and a stop before a word: none.
+  const record = rows(...turn("one", byPerson), ...turn("capped", { status: "interrupted", stop: { code: "cap" } }), ...turn("failed", { status: "failed" }), ...turn("whole", { status: "completed" }), ...turn(undefined, byPerson), ...turn("two", byPerson));
+  const turns = cliStoppedTurns(record);
+  assert.deepEqual(turns.map((one) => one.text), ["one", "two"]);
+  const effect = (id, name, ids) => ({ id, kind: "kernel.start", data: { name, input: { ids } } });
+  const [one, two] = turns;
+  // Between the end of the turn before and its own: the first placed; a recovery's carried ids where it placed none.
+  assert.deepEqual(openedBy(turns, [effect(two.at - 1, "place", ["late"]), effect(one.after + 1, "place", ["first"]), effect(one.after + 2, "place", ["steer"]), effect(two.after + 1, "covers", ["carried"])]).map((each) => each.submission), ["first", "carried"]);
+  assert.deepEqual(openedBy(turns, [effect(one.after + 1, "date", ["no"]), effect(two.at + 1, "place", ["after"])]), []);
+});
+
+/** A store whose journal is `conversations` (by id, each its entries oldest first), paged newest first as the store pages
+ *  one. `page(id)` is told of each page asked of a conversation. */
+const journalOf = (conversations, page = () => {}) => ({
+  readJournal: () => ({
+    scanConversations: async () => ({ items: Object.keys(conversations).map((id) => ({ id: Number(id) })) }),
+    scanEntries: async ({ conversationId, order, minEntryId = 0, maxEntryId = Infinity }, limit, after) => {
+      assert.equal(order, "descending");
+      page(conversationId);
+      const rows = conversations[conversationId].filter(({ id }) => id >= minEntryId && id <= maxEntryId && id < (after ?? Infinity)).reverse();
+      const items = rows.slice(0, limit);
+      return { items, ...(rows.length > limit ? { next: items.at(-1).id } : {}) };
+    },
+  }),
+});
+
+test("a run longer than a terminal's join reads: a stop at its end is shown, one at its beginning or cut by the bound is not, and no page past the bound is asked for", async () => {
+  const root = [];
+  const session = [];
+  let id = 0;
+  const put = (list, kind, data) => list.push({ id: (id += 1), kind, data });
+  const turn = (submission, words, end) => {
+    put(root, KINDS.message, { role: "person", text: "go" });
+    put(root, KINDS.turnStart, {});
+    put(session, "kernel.start", { name: "place", input: { ids: [submission] } });
+    put(root, KINDS.message, { role: "model", text: words });
+    put(root, KINDS.turnEnd, end);
+  };
+  const byPerson = { status: "interrupted", byPerson: true };
+  const whole = (turns) => { for (let n = 0; n < turns; n += 1) turn(`w-${id}`, "whole", { status: "completed" }); };
+  turn("early", "early words", byPerson);
+  whole(300);
+  // The bound falls between this one's start and its words.
+  turn("halved", "halved words", byPerson);
+  const late = STOPPED_READ_ENTRIES - 2 - 4;
+  whole(Math.floor(late / 4));
+  for (let n = 0; n < late % 4; n += 1) put(root, "agentrun.phase", {});
+  turn("late", "late words", byPerson);
+  assert.equal(root.filter((entry) => entry.id >= root.at(-STOPPED_READ_ENTRIES).id).at(0).data.role, "model", "cut inside the halved turn");
+  const asked = [];
+  assert.deepEqual(await attachStopped(journalOf({ 1: root, 2: session }, (of) => asked.push(of)), "run"), [{ submission: "late", text: "late words" }]);
+  assert.deepEqual(asked, [...Array(10).fill(1), 2], "the root to its bound, the session back to the one stop shown");
+  // Given up: no page after it.
+  const gave = new AbortController();
+  const pages = [];
+  await assert.rejects(attachStopped(journalOf({ 1: root, 2: session }, (of) => pages.push(of) === 3 && gave.abort()), "run", gave.signal), { name: "AbortError" });
+  assert.deepEqual(pages, [1, 1, 1]);
+});
+
+// An answer a person stops while it is written is not in Claude Code's transcript, so a history names it in a field of its
+// own, off the run's record.
+const STORY = "The keeper climbed the stairs at dusk.";
+
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: a terminal that joins after a stopped answer is told it, under the message its turn began with; a turn stopped before a word, and one that ended whole, add none`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    // Enough past the story for the front to stream it while it holds back the tail for redaction.
+    const written = (which) => `${STORY} ${which}: the key is ${KEY}. ${"more ".repeat(200)}`;
+    const newest = (body) => JSON.stringify(body.messages.at(-1));
+    const gateway = await startFauxGateway({
+      hang: ({ body }) => newest(body).includes("think first"),
+      begin: ({ body }) => newest(body).includes("tell the story"),
+      text: ({ body }) => (newest(body).includes("tell the story") ? written(newest(body).includes("again") ? "two" : "one") : "Answered."),
+    });
+    t.after(() => gateway.close());
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: gateway.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    // The runner's reads of a journal newest first, by the page a join's read of the stopped answers takes: while `holding`,
+    // each is counted and waits.
+    let holding;
+    const watchRunnerStore = (opened) => {
+      const read = opened.readJournal.bind(opened);
+      opened.readJournal = (...args) => {
+        const journal = read(...args);
+        return new Proxy(journal, { get: (of, key) => (key !== "scanEntries" ? (typeof of[key] === "function" ? of[key].bind(of) : of[key]) : async (query, limit, ...rest) => {
+          if (holding && query.order === "descending" && limit === 500) (holding.pages += 1), await holding.released;
+          return of.scanEntries(query, limit, ...rest);
+        }) });
+      };
+    };
+    const { api, url, token, store } = await serve(t, { faux: undefined, watchRunnerStore, ...more });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
+    const id = (await api("POST", "/agents/claude/runs", { input: { content: "" } })).body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    const idle = () => until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 90_000);
+    const asked = (words) => until(() => gateway.requests.some(({ method, body }) => method === "POST" && newest(body).includes(words)), `the model asked ${words}`, 120_000);
+    const say = (words) => {
+      const uuid = randomUUID();
+      tui.send({ event: { type: "user", uuid, message: { role: "user", content: words } }, ack: uuid });
+      return uuid;
+    };
+    const answered = async (words) => {
+      const before = results(tui);
+      say(words);
+      await until(() => results(tui) > before, `${words} answered`, 120_000);
+      await idle();
+    };
+    const stopped = async (words, inTheMiddle) => {
+      const [before, live] = [results(tui), tui.got.filter((f) => f.live?.text).length];
+      const uuid = say(words);
+      await asked(words);
+      if (inTheMiddle) await until(() => tui.got.filter((f) => f.live?.text).length > live, "the answer as it is written", 60_000);
+      // Claude Code saves what it was sent a moment after it asks its model: a person's Esc comes later than that.
+      await until(() => writtenDown(store, id, words), "its message in the CLI's own record", 60_000);
+      const request_id = randomUUID();
+      tui.send({ event: { type: "control_request", request_id, request: { subtype: "interrupt" } } });
+      await until(() => results(tui) > before, "the stopped turn's end", 60_000);
+      await idle();
+      return uuid;
+    };
+    const joins = async () => {
+      const later = await attachClaude(t, url, token, id);
+      await until(() => later.got.some((f) => Array.isArray(f.history)), "its history");
+      await later.close();
+      return later.got.find((f) => Array.isArray(f.history));
+    };
+    const entry = (uuid, which) => ({ id: uuid, text: written(which).replace(KEY, "[redacted]") });
+
+    await answered("say hello");
+    assert.equal((await joins()).stopped, undefined, "nothing stopped yet");
+    const one = await stopped("tell the story", true);
+    const first = await joins();
+    assert.deepEqual(first.stopped, [entry(one, "one")]);
+    assert.ok(first.history.some((message) => message.type === "user" && message.uuid === one), "named as the history names it");
+    await stopped("think first", false);
+    assert.deepEqual((await joins()).stopped, [entry(one, "one")], "stopped before a word: none of its own");
+    const two = await stopped("tell the story again", true);
+    await answered("thank you");
+    const last = await joins();
+    assert.deepEqual(last.stopped, [entry(one, "one"), entry(two, "two")], "both, in order");
+    assert.ok(!JSON.stringify(last).includes(KEY), "a value the run holds is covered");
+    // A read that takes past the wait: the history goes without it, and the runner asks for no page after the one it was on.
+    let release;
+    holding = { pages: 0, released: new Promise((resolve) => (release = resolve)) };
+    const without = await joins();
+    assert.equal(without.stopped, undefined);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.equal(holding.pages, 1);
+    holding = undefined;
+    await tui.close();
+  });
+}
+
 // A question asked while the run's session is held open (a browser is up): no line closes, so the terminals are told it
 // by a frame of its own.
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
@@ -1690,8 +1952,13 @@ for (const late of [false, true]) {
     assert.ok(after.length <= 2, `the message's turn and at most the raise's own: ${after.length}`);
     // The thread itself, as a client that attaches afterwards is given it: the wait above is as long as the run stays
     // unpaused with nothing to do, so it may be paused by now.
-    const again = await attachClaude(t, url, token, id, WAKE);
-    await until(() => again.got.some((frame) => Array.isArray(frame.history)), "the history", 40_000);
+    // One that comes as the run pauses is closed, and comes back.
+    let again;
+    const told = () => again?.got.some((frame) => Array.isArray(frame.history));
+    await until(async () => {
+      if (!told() && again?.ws.readyState !== WebSocket.OPEN) again = await attachClaude(t, url, token, id, WAKE);
+      return told();
+    }, "the history", 40_000);
     // Its own message, or one sent with the run's note of the raise, which is shown as a notice.
     const { history } = again.got.find((frame) => Array.isArray(frame.history));
     const inThread = history.filter((entry) => entry.type === "user" || entry.subtype === "informational").map((entry) => JSON.stringify(entry.message ?? entry.content));

@@ -591,6 +591,91 @@ test("Esc in the middle of an answer: what was drawn of it stays, said to be int
   assert.deepEqual(drawn("m-5").filter((one) => one.startsWith("assistant")), ["assistant: Nearly ", "assistant: done."]);
 });
 
+// An answer a person stopped is not in a history's messages: its `stopped` names it, under the message its turn began with.
+const typedBy = (uuid, words) => ({ type: "user", uuid, message: { role: "user", content: words }, session_id: "s", parent_tool_use_id: null });
+const answerBy = (uuid, words) => ({ type: "assistant", uuid, message: { id: `msg-${uuid}`, role: "assistant", content: [{ type: "text", text: words }] }, session_id: "s", parent_tool_use_id: null });
+const STOP_WORDS = "user: [Request interrupted by user]";
+/** What stands on the screen, oldest first: each message's side and words. */
+const screen = async (events) => (await events("limit=500&sort_order=asc")).data.map((event) => event.payload).filter((one) => one.type === "user" || one.type === "assistant")
+  .map((one) => `${one.type}: ${typeof one.message.content === "string" ? one.message.content : one.message.content.map((block) => block.text ?? block.type).join(" ")}`);
+
+test("a stopped answer in a terminal opened afresh: what was written and the stop's words under its message and above the next; an unknown message is left out; a history without the field is as it was", async (t) => {
+  const history = [typedBy("u1", "one"), typedBy("u2", "two"), { type: "system", subtype: "informational", level: "info", content: "a command ended", uuid: "n1" }, typedBy("u3", "three"), typedBy("q1", "and the dates"), typedBy("u4", "four")];
+  const stopped = [{ id: "u1", text: "Half of one" }, { id: "gone", text: "Half of none" }, { id: "u2", text: "Half of two" }, { id: "u3", text: "Half of three", steered: ["q1"] }, { id: "u4", text: "Half of four" }];
+  const { events } = await shimOf(t, standIn({ history, stopped, open: false }));
+  assert.deepEqual(await screen(events), ["user: one", "assistant: Half of one", STOP_WORDS, "user: two", "assistant: Half of two", STOP_WORDS, "user: three", "user: and the dates", "assistant: Half of three", STOP_WORDS, "user: four", "assistant: Half of four", STOP_WORDS]);
+  assert.equal((await events("limit=500&sort_order=asc")).data.at(-1).event_type, "result", "the run reads idle after it");
+  const without = await shimOf(t, standIn({ history, open: false }));
+  assert.deepEqual(await screen(without.events), ["user: one", "user: two", "user: three", "user: and the dates", "user: four"]);
+});
+
+test("a terminal that was away when the answer was stopped draws it when it is back, once, above what came after", async (t) => {
+  const hub = standIn({ history: [typedBy("u1", "one")], open: true });
+  const { events } = await shimOf(t, hub);
+  hub.history = { history: [typedBy("u1", "one"), typedBy("u2", "two"), answerBy("a2", "Done.")], stopped: [{ id: "u1", text: "Half of one" }], open: false };
+  for (const attaches of [2, 3]) {
+    hub.drop(1006);
+    await until(() => hub.sockets.length === attaches);
+    hub.send({ message: answerBy(`end-${attaches}`, `back ${attaches}`) });
+    for (const end = Date.now() + 3000; !(await screen(events)).includes(`assistant: back ${attaches}`); ) assert.ok(Date.now() < end, "timed out");
+  }
+  assert.deepEqual(await screen(events), ["user: one", "assistant: Half of one", STOP_WORDS, "user: two", "assistant: Done.", "assistant: back 2", "assistant: back 3"]);
+});
+
+test("a terminal that saw the stop itself and connects again draws nothing of it a second time: its Esc answered or not when the line was lost, and the record there or not yet", async (t) => {
+  const half = "Half of an answer ";
+  const whole = `${half}and a little more`;
+  const past = { history: [typedBy("u1", "one")], open: false };
+  const named = { ...past, stopped: [{ id: "u1", text: whole }] };
+  /** A terminal in the turn of `one`, a piece of its answer drawn and Esc pressed. `end`: what the run says before the line
+   *  is lost. `back`: each history it is sent as it connects again. */
+  const after = async (end, back) => {
+    const hub = standIn({ history: [typedBy("u1", "one")], open: true });
+    const { events, post } = await shimOf(t, hub);
+    hub.send({ live: { id: "m-1", at: 0, text: half } });
+    await post({ type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } });
+    for (const frame of end) hub.send(frame);
+    for (const history of back) {
+      const attaches = hub.sockets.length + 1;
+      hub.history = history;
+      hub.drop(1006);
+      await until(() => hub.sockets.length === attaches);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return screen(events);
+  };
+  const answeredEsc = { message: { type: "control_response", response: { subtype: "success", request_id: "esc-1" } } };
+  const ended = { message: { type: "result", subtype: "error_during_execution", uuid: "r-1" } };
+  assert.deepEqual(await after([answeredEsc, ended], [named, named]), ["user: one", `assistant: ${half}`, STOP_WORDS], "it saw the turn end");
+  assert.deepEqual(await after([answeredEsc], [named, named]), ["user: one", `assistant: ${whole}`, STOP_WORDS], "answered, its end not heard");
+  assert.deepEqual(await after([], [named, named]), ["user: one", `assistant: ${whole}`, STOP_WORDS], "not answered");
+  assert.deepEqual(await after([answeredEsc], [past, named]), ["user: one", `assistant: ${half}`, STOP_WORDS], "the record not there yet");
+});
+
+test("an answer stopped from elsewhere is never drawn below a message typed after it: the run stopped or the line lost, the history holding that message already or not", async (t) => {
+  for (const [ended, held] of [[true, false], [true, true], [false, false], [false, true]]) {
+    const { run, hub, events, type, shim } = await sessionLost(t, ended ? { ended: "stopped", end: "2026-01-01T00:00:01.000Z" } : {}, { history: [userSaid("u1", "one")], redialMs: 100 });
+    hub.history = { history: [userSaid("u1", "one"), ...(held ? [userSaid("copy-1", "two")] : [])], stopped: [{ id: "u1", text: "Half of one" }], open: false };
+    if (ended) {
+      run.leave(1000, "the run ended");
+      await until(() => shim.paused);
+      run.gone = false;
+    } else hub.drop(1006);
+    const typed = type("typed-1", "two");
+    if (!ended) {
+      await until(() => hub.got.length === 1);
+      hub.send({ ack: hub.got[0].ack });
+    }
+    assert.equal((await typed).status, 200);
+    await until(() => hub.sockets.length === 2 && !shim.paused);
+    hub.send({ message: modelSaid("a2", "Done.") });
+    for (const end = Date.now() + 3000; !(await screen(events)).includes("assistant: Done."); ) assert.ok(Date.now() < end, "timed out");
+    // What the TUI drew itself is no event of the shim's: all that comes after `one` here stands below `two`.
+    assert.deepEqual((await screen(events)).filter((one) => one !== "user: two"), ["user: one", "assistant: Done."], `run stopped: ${ended}, message held: ${held}`);
+    shim.close();
+  }
+});
+
 test("the TUI's header: the box's folder in a system/init of the shim's own on its first stream, once the TUI has had time to take the folder a plain name, then the run's model; a run with no reply yet names its model at the first", async (t) => {
   const inits = (text) => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((payload) => payload?.type === "system" && payload.subtype === "init");
   const streamOf = async (call) => {
@@ -1461,6 +1546,24 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   const desktop = [".cache", ".cache/dconf", ".cache/dconf/user"];
   assert.deepEqual(readdirSync(home, { recursive: true }).filter((path) => !desktop.includes(path)), [], "the TUI wrote to its HOME");
   assert.deepEqual(readdirSync(tmp), [], "nothing left in its temp folder: the TUI's files were in its launch folder, removed once it had exited");
+});
+
+test("the pinned TUI opened after an answer was stopped: what was written of it and Interrupted stand under its message, above the next one", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
+  const stopped = { asked: "tell me the story", text: "The keeper climbed the stairs at dusk.", after: "what happened next" };
+  const steps = [["wait", "what happened next", 30_000], ["sleep", 1500], ["cap", "joined"]];
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ stopped })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+  assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+  assert.match(out.caps.joined, /❯ tell me the story\s*\n\s*● The keeper climbed the stairs at dusk\.\s*\n\s*[∷⎿]\s*Interrupted[\s\S]*❯ what happened next/);
+});
+
+test("the pinned TUI whose answer is stopped from elsewhere: the next message typed stands above its own answer alone, with nothing of the stopped one between", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
+  const elsewhere = { asked: "tell me the story", text: "The keeper climbed the stairs at dusk.\nHe carried", answer: "She reached the lamp." };
+  const steps = [["wait", "The keeper climbed", 30_000], ["stop"], ["wait", "stopped from outside"], ["sleep", 500], ["type", "what happened next"], ["sleep", 500], ["key", "Enter"], ["wait", "She reached the lamp"], ["sleep", 1500], ["cap", "next"]];
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ elsewhere })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+  assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+  assert.match(out.caps.next, /stopped from outside[\s\S]*❯ what happened next\s*\n\s*● She reached the lamp\./);
 });
 
 test("the pinned TUI joined while a call runs: the call is drawn at work, and Esc is sent on to the run", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {

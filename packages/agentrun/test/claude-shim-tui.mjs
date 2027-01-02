@@ -55,7 +55,7 @@ const got = [];
 // stopped turn takes to end, and `writes` what it writes instead of its call; `refuses`, which Esc the run refuses, counted from 1, and it stops nothing; `asks`, the questions the run waits on from the step ["ask"] on, its session gone; the rest
 // the shim's.
 let escs = 0;
-const { effort, running, endsMs, writes, refuses, asks, ...options } = JSON.parse(optionsJson ?? "{}");
+const { effort, running, endsMs, writes, refuses, asks, stopped, elsewhere, ...options } = JSON.parse(optionsJson ?? "{}");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One WebSocket frame from the server: unmasked, whole. */
@@ -82,6 +82,9 @@ function fresh() {
   });
 }
 
+let cutTurn; // the message of the turn that an `elsewhere` stop cuts
+let wentOn = false; // a run stopped from elsewhere takes the next message typed, and has a session again
+let stopElsewhere; // ends the session as a Stop from elsewhere does
 let cut; // ends the turn that stays at its call
 let held; // goes on with the turn that holds at its call, once it has taken the next one typed
 let pause; // ends the attach as a run's idle pause does
@@ -93,7 +96,26 @@ front.on("upgrade", (req, sock) => {
   const send = (frame) => sock.write(wsFrame(1, Buffer.from(JSON.stringify(frame))));
   // Joined while the turn's first call runs: it stays at it until an interrupt ends it.
   if (running) cut = () => ((cut = undefined), send({ message: { ...fresh().at(-1), subtype: "error_during_execution", is_error: true, result: undefined } }));
-  send(running ? { history: history.slice(0, 3), open: true } : { history, open: false });
+  // `stopped`, an answer stopped before this terminal opened: `{ asked, text, after }`, the message its turn began with and
+  // one typed after the stop.
+  const typedThen = (content) => ({ type: "user", uuid: randomUUID(), message: { role: "user", content }, session_id: history[0].session_id, parent_tool_use_id: null });
+  const [began, after] = stopped ? [typedThen(stopped.asked), typedThen(stopped.after)] : [];
+  // `elsewhere`, `{ asked, text, answer }`: the terminal opens on an answer being written (`text`), the step ["stop"] ends
+  // the run as a Stop from elsewhere does, and the message typed next goes on with it: `answer`.
+  if (elsewhere && !wentOn) {
+    cutTurn = typedThen(elsewhere.asked);
+    send({ history: [...history, cutTurn], open: true });
+    send({ live: { starts: true } });
+    send({ live: { id: "msg_elsewhere", at: 0, text: elsewhere.text } });
+    stopElsewhere = () => ((gone = Object.assign(() => {}, { done: true })), sock.end(wsFrame(8, Buffer.concat([Buffer.from([1000 >> 8, 1000 & 0xff]), Buffer.from("the run ended")]))));
+  }
+  if (elsewhere && wentOn) {
+    // Its history does not hold the message just typed yet.
+    send({ history: [...history, cutTurn], stopped: [{ id: cutTurn.uuid, text: elsewhere.text }], open: false });
+    setTimeout(() => send({ message: { type: "assistant", uuid: randomUUID(), message: { id: "msg_next", type: "message", role: "assistant", content: [{ type: "text", text: elsewhere.answer }] }, session_id: history[0].session_id, parent_tool_use_id: null } }), 800);
+    setTimeout(() => send({ message: fresh().at(-1) }), 1000);
+  }
+  if (!elsewhere) send(running ? { history: history.slice(0, 3), open: true } : stopped ? { history: [...history, began, after], stopped: [{ id: began.uuid, text: stopped.text }], open: false } : { history, open: false });
   // Use the hub for the prompt echo and the harness notice. The recorded history and replies stay with the stand-in.
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false });
   hub.join({ send: ({ message }) => {
@@ -167,8 +189,12 @@ front.on("upgrade", (req, sock) => {
 await new Promise((resolve) => front.listen(0, "127.0.0.1", resolve));
 let gone; // ends the session, and no other comes
 const posts = [];
-const state = async () => ({ asks: "the questions", id: "asked-1", at: "2026-01-01T00:00:00.000Z", questions: asks });
-const post = async (content) => (posts.push(content), { id: "answer-1" });
+const state = async () => elsewhere ? { ended: "stopped", end: "2026-01-01T00:00:01.000Z" } : ({ asks: "the questions", id: "asked-1", at: "2026-01-01T00:00:00.000Z", questions: asks });
+const post = async (content) => {
+  posts.push(content);
+  if (elsewhere) (wentOn = true), (gone.done = false);
+  return { id: "answer-1" };
+};
 const attach = async () => {
   if (gone?.done) throw Object.assign(new Error("no session"), { status: 404 });
   await sleep(wakes);
@@ -203,6 +229,7 @@ try {
     if (kind === "withdraw") for (const line of shim.refusedHere(got.filter((frame) => frame.event?.message?.content === arg).map((frame) => ({ message_id: frame.event.uuid, reason: "a stop came first (stand-in)" })))) shim.note(`agentrun: ${line}`);
     if (kind === "rested") shim.rested();
     if (kind === "ask") gone();
+    if (kind === "stop") stopElsewhere();
     if (kind === "answered") for (const end = Date.now() + 10_000; !posts.length; await sleep(100)) if (Date.now() > end) throw new Error("no answer came");
     if (kind === "type") tmux("send-keys", "-l", arg);
     if (kind === "key") tmux("send-keys", arg);

@@ -11,7 +11,7 @@ import type { Claim } from "../store/store.js";
 import { HOST_PHASE } from "../timeline/index.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimLiveAt } from "./adapter-run-spec.js";
-import { ATTACH_FIRST_MS, type AttachableSession, type AttachDoor, attachCheck, attachMessage, attachQuestion, attachWrote, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
+import { ATTACH_FIRST_MS, type AttachableSession, type AttachDoor, attachCheck, attachMessage, attachQuestion, attachStopped, attachWrote, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
 import { RUN_ENDED, RUN_PAUSED, SESSION_GONE } from "./codex-front.js";
 import { heldOrThrow } from "./held.js";
 import { HOLD_TURN, KINDS } from "./journal-kinds.js";
@@ -78,6 +78,8 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
       submit: (text, id, caller, again, asked) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, refuseHarnessOff, caller, deps.data, deps.env, again === true, open.ownKey(), asked) : heldDoor(() => heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller, again === true, open.ownKey(), asked), DOOR_FAILED)),
       // The question a Claude client is told while its session is held on it (a Codex hub says its own).
       question: () => (sealKey ? attachQuestion(deps.store, sealKey, claim.runId) : heldOrThrow("a session's question").codexAttachQuestion()),
+      // The answers a person stopped, which a Claude terminal that joins later draws.
+      stopped: (signal) => (sealKey ? attachStopped(deps.store, claim.runId, signal) : heldOrThrow("a session's stopped answers").codexAttachStopped(signal)),
       // A person's `!command`, held to the checks a turn of theirs is (the message check for the person named at its
       // attach among them), cut as its words would be, before it runs.
       check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), refuseHarnessOff, caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller), CHECK_FAILED)),

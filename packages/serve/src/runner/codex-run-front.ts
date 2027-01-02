@@ -75,6 +75,8 @@ export interface AttachDoor {
   submit(text: string, id: string, caller?: AttachCaller, again?: boolean, asked?: string | null): Promise<void>;
   /** The question the run waits on (attachQuestion), for a Claude client of a session held on it. */
   question?(): Promise<HeldQuestion | undefined>;
+  /** The answers a person stopped (attachStopped), for a Claude client's history. */
+  stopped?(signal?: AbortSignal): Promise<readonly StoppedAnswer[]>;
   interrupt(named?: boolean): Promise<boolean | void>;
   /** Writes a client's stop on its waiting message's row (Store.stopWaiting). */
   stopWaiting?(id: string): Promise<boolean>;
@@ -348,7 +350,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   opts = { ...opts, door: { submit: (text, id, caller, again, asked) => {
     const submit = () => (asked !== undefined ? given.submit(text, id, caller, again, asked) : again ? given.submit(text, id, caller, again) : given.submit(text, id, caller));
     return answering(again ? unsure(submit()) : unbegun.took(id, () => unsure(submit())));
-  }, ...(given.question ? { question: () => given.question!() } : {}), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
+  }, ...(given.question ? { question: () => given.question!() } : {}), ...(given.stopped ? { stopped: (signal) => given.stopped!(signal) } : {}), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -694,7 +696,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       rules,
       session: opts.session,
       // The hub names no caller: the front's is put in its place.
-      door: { submit: (text, id, _, again, asked) => asked !== undefined ? opts.door.submit(text, id, caller, again, asked) : again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), ...(opts.door.question ? { question: opts.door.question } : {}), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}), ...(opts.door.diff ? { diff: opts.door.diff } : {}) },
+      door: { submit: (text, id, _, again, asked) => asked !== undefined ? opts.door.submit(text, id, caller, again, asked) : again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), ...(opts.door.question ? { question: opts.door.question } : {}), ...(opts.door.stopped ? { stopped: opts.door.stopped } : {}), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}), ...(opts.door.diff ? { diff: opts.door.diff } : {}) },
       redact: opts.redact,
       ...(opts.held ? { held: opts.held } : {}),
       ...(opts.ahead ? { ahead: opts.ahead } : {}),
@@ -1253,6 +1255,50 @@ export async function attachQuestion(store: Store, sealKey: Buffer, runId: strin
   const { momentOverStore } = await import("../store-view.js");
   const moment = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
   return moment?.questionAskedAt !== undefined && moment.questionWords !== undefined ? { text: moment.questionWords, asked_at: moment.questionAskedAt } : undefined;
+}
+
+/** An answer a person stopped while it was written: the text, as the run's record has it, and the submission its turn
+ *  began with. */
+export interface StoppedAnswer {
+  readonly submission: string;
+  readonly text: string;
+}
+/** The most of a run's newest root entries that a terminal's join reads for its stopped answers. A turn older than they
+ *  reach is not shown. */
+export const STOPPED_READ_ENTRIES = 5_000;
+const STOPPED_PAGE = 500;
+/** The answers a person stopped in run `runId`, a CLI's, oldest first, off the newest entries of its journal
+ *  (STOPPED_READ_ENTRIES). Once `signal` aborts, no further page is asked for, and the read throws. */
+export async function attachStopped(store: Store, runId: string, signal?: AbortSignal): Promise<readonly StoppedAnswer[]> {
+  const [{ BACKGROUND_CONTEXT }, { ROOT_CONVERSATION_ID }, { cliStoppedTurns, openedBy }] = await Promise.all([import("@earendil-works/chord/context"), import("@earendil-works/pi-durable"), import("./loop/computer-notes.js")]);
+  const journal = store.readJournal(runId);
+  /** The pages of `scan`, in its order, until there are no more or `most` items are read; `cut` when some were left. */
+  const pages = async <T>(scan: (cursor: never) => Promise<{ readonly items: readonly T[]; readonly next?: unknown }>, most = Infinity) => {
+    const items: T[] = [];
+    let cursor: unknown;
+    do {
+      signal?.throwIfAborted();
+      const page = await scan(cursor as never);
+      items.push(...page.items);
+      cursor = page.next;
+    } while (cursor !== undefined && items.length < most);
+    return { items, cut: cursor !== undefined };
+  };
+  const newest = (conversationId: typeof ROOT_CONVERSATION_ID, bounds: { readonly minEntryId?: number; readonly maxEntryId?: number }, most?: number) =>
+    pages((cursor) => journal.scanEntries({ conversationId, order: "descending", ...bounds } as never, STOPPED_PAGE, cursor, BACKGROUND_CONTEXT), most);
+  const root = await newest(ROOT_CONVERSATION_ID, {}, STOPPED_READ_ENTRIES);
+  // In a reading that was cut, the oldest turn has no end before it (`after` 0): where it began isn't known.
+  const turns = cliStoppedTurns(root.items.reverse()).filter(({ after }) => !root.cut || after > 0);
+  if (turns.length === 0) return [];
+  // The other conversations hold the sessions' records (the root's entry that names one may be older than what was read):
+  // each is read from the newest stop back to where the oldest one's turn may have begun.
+  const conversations = await pages((cursor) => journal.scanConversations({ order: "ascending" } as never, STOPPED_PAGE, cursor, BACKGROUND_CONTEXT));
+  const span = { minEntryId: turns[0]!.after + 1, maxEntryId: turns.at(-1)!.at };
+  const rows = [];
+  for (const { id } of conversations.items) {
+    if (id !== ROOT_CONVERSATION_ID) rows.push(...(await newest(id as typeof ROOT_CONVERSATION_ID, span)).items);
+  }
+  return openedBy(turns, rows).map(({ submission, text }) => ({ submission, text }));
 }
 
 /** What a client is told of a turn (or a `!command`'s check, CHECK_FAILED) that failed: a refusal written for it as it is

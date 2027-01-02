@@ -65,6 +65,13 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   id, as it went live), the latest 128 KB of them (whole messages; a tool result over 4,000 characters is given as its size only). The latest messages sent live
   follow it unless it holds them, since the journal takes a message a moment after it is sent. No drive needs to run: a
   client that attaches between turns starts nothing. Nothing else reaches a client before its history.
+- **Stopped answers.** The CLI's transcript holds no answer that a person stopped while it was written, so the history
+  names each one in a field of its own, `stopped` (frames below), from the run's record (the door's `stopped`): the text
+  the model had written since its last call or whole message, under the message its turn began with. A turn that wrote
+  nothing, or ended any other way, has none, and neither has one whose message the history does not show. The record is
+  read from its newest entry back over the root's latest 5,000, so an older stop is not shown (nor the oldest turn of
+  those, whose beginning is not among them). A record that cannot be read, or not within 5 seconds, leaves the field out,
+  and nothing more of it is read.
 - **Live messages.** Each message a drive's CLI emits goes to every client: each turn's user message, whoever sent it
   (the CLI does not echo it, so the harness tells the hub as it sends it), the model's blocks, tool results, and each
   turn's result with no cost of the CLI's own (the run is billed by its own meter). Of the CLI's stream events only the
@@ -119,10 +126,12 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 One JSON object per WebSocket text frame. The host redacts every frame it sends.
 
 Hub to client:
-- `{"history": [...], "open": bool, "again"?: true, "questions"?: true, "truncated"?: true, "error"?: "..."}`: once,
-  first. `open`: a turn runs now and its result has not been sent. `again`: this server takes a `user` message sent a
+- `{"history": [...], "stopped"?: [...], "open": bool, "again"?: true, "questions"?: true, "truncated"?: true, "error"?: "..."}`: once,
+  first. `stopped`: the answers a person stopped, oldest first, each `{"id", "text", "steered"?}`: `id` is the `uuid` the
+  history gives the message its turn began with, `steered` those of the messages the turn took while it ran. A client
+  draws each at the end of its turn, and may pass the field over. `open`: a turn runs now and its result has not been sent. `again`: this server takes a `user` message sent a
   second time. `questions`: this server tells a held question and checks a message's `question_asked_at`. The latest
-  128 KB, a tool result past 4,000 characters as its size alone.
+  128 KB, `stopped` counted, a tool result past 4,000 characters as its size alone.
 - `{"question": {"text", "asked_at"}}`: the session is held on this question, `text` and `asked_at` as the run's read has
   them in `pending`. It can come again for the same question (on joining, and after a message refused for it). A client
   may pass it over.
@@ -175,6 +184,8 @@ says so once.
   held value stands in the text, and all of a private key block until its end is there. What is held back is never sent
   as a piece: the whole message follows, redacted whole. So of an answer that is stopped or refused the terminal shows
   what was sent by then and no more. An answer with over 64 KB held back is sent whole at its end.
+  A stopped answer that a history names is sent to its last letter: a value the run holds stays covered where it joins
+  the messages around it, and its end is left out from where one had begun.
 - **In.** `{"event", "ack"}`, with `again` when it is `true` and `question_asked_at` when it is a string or `null`, and
   nothing else. Its event is a `user` turn (with an
   ack) or a `control_request`; any other event is refused under its ack, anything else dropped. At most 256 acks of one
@@ -213,6 +224,10 @@ says so once.
   route and no experiment flag. A run of any other harness is answered there as a missing run, and a `claude-agent`
   run at Codex's route. A run's `pane` still takes `codex` alone: the CLIs a run's TUI attaches to
   (`RUN_ATTACH_CLIS`) are not the CLIs a pane runs.
+- **A stopped answer in a terminal that joins later.** The shim draws each of the history's `stopped` answers at the end
+  of its turn, its text and then Claude Code's own words for a stop, as it does after an Esc of its own. A terminal draws
+  an answer once: one that saw the turn end draws nothing of it when it connects again. Nor is one drawn below what was
+  typed: once a message is typed, the answers stopped in turns already on the screen have no place left there.
 - **A run with no input.** A `claude-agent` run may start blank: its first turn is its first client's message. A
   message that comes while the run holds for its clients is its next turn, sent under the client's id, never a steer
   into the idle session (the harness steers mid-turn; the hold has no turn to steer).
