@@ -7,7 +7,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { connect } from "node:net";
 import ssh2 from "ssh2";
-import { PID_KILL, quote } from "../dist/hosted/scripts.js";
+import { pidKill, quote } from "../dist/hosted/scripts.js";
 
 export const KEY = "sk_live_fake_agent37_0123456789abcdef";
 export const API_URL = "https://api.agent37.test";
@@ -47,8 +47,11 @@ function stoppedSoon(pid) {
 	return false;
 }
 
-/** Whether a command line is the shared pid kill (pidKill, shell-quoted as the adapter sends it). */
-export const isKill = (command) => command.includes(quote(PID_KILL));
+/** The shared pid kill's two scripts, shell-quoted: the checked one, which SshExec sends, and the plain one. */
+const KILLS = [true, false].map((checked) => quote(pidKill({ pid: "1", start: "1" }, checked)[2]));
+
+/** Whether a command line is a shared pid kill (pidKill, shell-quoted as the adapter sends it). */
+export const isKill = (command) => KILLS.some((kill) => command.includes(kill));
 
 /** How long a test waits for a kill command to exit: its walk over /proc took 2.6-6.1 s at nice 19 on a loaded host. */
 export const KILL_EXIT_MS = 60_000;
@@ -208,7 +211,7 @@ export function fakeRest({ key = KEY, settleMs = 0 } = {}) {
  * side, and close() ends them all, then the server. accept(ctx), when given, decides each login in place of the one
  * key as root (Morph's gateway: its own username, any key); run(command, stream, { username, instance }), when given, may answer
  * a command itself (true), in place of bash, told the user the connection logged in as. runs lists each command bash
- * ran, { command, exited }, exited resolving with its { code, signal } once it exits; close() waits for a kill command
+ * ran (rewrite(command), when given, is the line bash gets; commands and runs keep it as sent), { command, exited }, exited resolving with its { code, signal } once it exits; close() waits for a kill command
  * still running (isKill), up to KILL_EXIT_MS, before it ends the rest, so a kill is never cut mid-walk by the test's own
  * teardown (which would leave what it stopped stopped). hangup, when set, ends a session's command as an sshd that
  * hangs it up when its channel closes: its pipes closed and its process group sent SIGHUP. holdKills (ms), when given,
@@ -219,7 +222,7 @@ export function fakeRest({ key = KEY, settleMs = 0 } = {}) {
  * instance named by the client's port in routes, which fakeWebSocket fills; state.denied counts the logins refused.
  * hostKey is the server's host key, its OpenSSH public line, which a client pins by its sha256 (fingerprintOf).
  */
-export async function fakeSshd({ publicKey, accept, run, authorized, routes, user = "root", hangup = false, holdKills }) {
+export async function fakeSshd({ publicKey, accept, run, authorized, routes, user = "root", hangup = false, holdKills, rewrite = (command) => command }) {
 	const host = keyPair();
 	const allowed = publicKey === undefined ? undefined : utils.parseKey(publicKey);
 	const commands = [];
@@ -276,7 +279,7 @@ export async function fakeSshd({ publicKey, accept, run, authorized, routes, use
 					commands.push(command);
 					const stream = acceptExec();
 					if (run?.(command, stream, { username, instance: routes?.get(info.port) })) return;
-					const child = spawn("bash", ["-c", command], { detached: true, stdio: ["pipe", "pipe", "pipe"] });
+					const child = spawn("bash", ["-c", rewrite(command)], { detached: true, stdio: ["pipe", "pipe", "pipe"] });
 					running = child;
 					children.add(child);
 					runs.push({ command, exited: new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal }))) });
@@ -351,13 +354,14 @@ export async function fakeSshd({ publicKey, accept, run, authorized, routes, use
 /**
  * A WebSocket class as Node's global one is used here: the edge refuses a key that is not the workspace's (closed with
  * 1008 before it opens, as Agent37's edge closes it), then every binary frame rides a TCP connection to port. opened lists
- * each URL and its headers. reach(url, headers), when given, decides in place of the key: the instance the tunnel
- * reaches, or undefined to refuse it (Tensorlake's proxy: a Bearer key and the sandbox id in a header).
+ * each URL and its headers. silence() carries no byte either way from then on, and closes nothing. reach(url, headers),
+ * when given, decides in place of the key: the instance the tunnel reaches, or undefined to refuse it (Tensorlake's
+ * proxy: a Bearer key and the sandbox id in a header).
  */
 export function fakeWebSocket({ port, key = KEY, routes, reach = (url, headers) => (headers["X-Agent37-Key"] === key ? new URL(url).hostname.split("-")[0] : undefined) }) {
 	const opened = [];
 	/** How many of the next tunnels fail to open (an error, then 1006), as a fresh instance's edge did once live. */
-	const state = { failing: 0, hanging: 0 };
+	const state = { failing: 0, hanging: 0, silent: false };
 	/** The tunnels closed by their caller, each with its readyState when it was closed. */
 	const closedBy = [];
 	class FakeWebSocket {
@@ -387,7 +391,7 @@ export function fakeWebSocket({ port, key = KEY, routes, reach = (url, headers) 
 					this.readyState = 1;
 					this.#emit("open", {});
 				});
-				this.#socket.on("data", (data) => this.#emit("message", { data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) }));
+				this.#socket.on("data", (data) => state.silent || this.#emit("message", { data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) }));
 				this.#socket.on("error", (error) => this.#emit("error", { message: error.message }));
 				this.#socket.on("close", () => this.#close(1006, ""));
 			});
@@ -397,7 +401,7 @@ export function fakeWebSocket({ port, key = KEY, routes, reach = (url, headers) 
 		}
 		send(data) {
 			if (this.readyState !== 1) throw new Error("not open");
-			this.#socket.write(Buffer.from(data));
+			if (!state.silent) this.#socket.write(Buffer.from(data));
 		}
 		close() {
 			if (this.readyState >= 2) return;
@@ -416,7 +420,7 @@ export function fakeWebSocket({ port, key = KEY, routes, reach = (url, headers) 
 			for (const listener of this.#listeners[type]) listener(event);
 		}
 	}
-	return { WebSocket: FakeWebSocket, opened, closedBy, failNext: (count) => (state.failing = count), hangNext: (count) => (state.hanging = count) };
+	return { WebSocket: FakeWebSocket, opened, closedBy, failNext: (count) => (state.failing = count), hangNext: (count) => (state.hanging = count), silence: () => (state.silent = true) };
 }
 
 /** All three, wired: a REST API, an sshd taking a fresh key (with sshdOptions: hangup, holdKills), and the WebSocket to it. */

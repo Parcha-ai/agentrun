@@ -2787,7 +2787,10 @@ is open until `end()`, which the adapter calls at once for a command it gives no
 signal or none; its listeners go on inside ssh2's callback, since one read off the tunnel can hold the open, the exit
 and the close together (seen live: a listener added after an `await` missed the exit). `kill()` runs a second command
 on the same connection, `pidKill`, that kills the pid and every process under it while it has that start time (a child
-that left the process group too), then closes the exec's channel, never a connection. An SSH signal request is not used: ssh2 sends one only
+that left the process group too). It waits up to 15 s for that command's answer, since the walk for the children can
+take seconds on a machine with many processes, then closes the exec's channel, never a connection. A kill with no
+answer, or one that may not end a process it found, leaves `killConfirmed()` false: that process may still run, or be
+paused. An SSH signal request is not used: ssh2 sends one only
 while stdin is open (`ssh2@1.17.0` `lib/Channel.js:237-246`), and it reaches one process, not its children.
 
 Every exec on an instance is a channel on one SSH connection that the provider shares: the daemon's upload, its install,
